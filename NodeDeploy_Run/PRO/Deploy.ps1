@@ -116,6 +116,10 @@
     v5.7.7: Cortex XDR no se instala con la bateria baja (Error 29002): aviso "SIN CARGADOR" en PRE-CHECKS y, si
     falla por eso, se reintenta cada 30 s hasta 10 min esperando al cargador; si no, fallo con el motivo claro.
     PDFelement 10 se detecta en Wondershare\PDFelement10 (antes, "colgado" en FileAssociation contaba como fallo).
+    PDFelement: en cuanto su log dice "Installation process succeeded" y sigue vivo 60 s (colgado en
+    FileAssociation.exe), se cierra y cuenta como terminado; antes esperaba los 180 s y salia como colgado (en
+    campo, la ventana se cerraba a mano). Estado de otro equipo o de otra copia del kit (state copiado con la
+    carpeta): se aparta a state\_anterior\ y se empieza limpio, con el informe y la marca en_curso.txt.
 
 .PARAMETER Phase
     full | install | resume -> instala lo pendiente (resume re-detecta y reintenta)
@@ -245,6 +249,32 @@ $Script:StatePath = (Convert-Path $StatePath)
 $Script:LogDir    = Join-Path $Script:StatePath 'logs'
 $Script:ReportDir = Join-Path $Script:StatePath 'reports'
 $Script:StateFile = Join-Path $Script:StatePath 'nodedeploy_state.json'
+# State de otro equipo o de otra ruta: viene copiado con la carpeta del kit (p. ej. del M.2 al Escritorio) y no vale
+# aqui (sesion, apps "running" y marca en_curso.txt ajenas, informe de otro equipo). Se aparta y se empieza limpio.
+$Script:ForeignStateNote = $null
+if ((Test-Path -LiteralPath $Script:StateFile) -and -not $DryRun) {
+    $old = $null
+    try { $old = Get-Content -LiteralPath $Script:StateFile -Raw | ConvertFrom-Json -ErrorAction Stop } catch {}
+    $why = $null
+    if ($old -and $old.PSObject.Properties.Name -contains 'computer' -and $old.computer -and $old.computer -ne $env:COMPUTERNAME) {
+        $why = "de otro equipo ($($old.computer))"
+    } elseif ($old -and $old.state_path -and $old.state_path.TrimEnd('\') -ne $Script:StatePath.TrimEnd('\')) {
+        $why = "de otra ruta ($($old.state_path))"
+    }
+    if ($why) {
+        $arch = Join-Path $Script:StatePath ('_anterior\' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        try {
+            New-Item -ItemType Directory -Force -Path $arch -ErrorAction Stop | Out-Null
+            $runDir = Split-Path -Parent $Script:StatePath
+            foreach ($f in $Script:StateFile, (Join-Path $Script:StatePath 'en_curso.txt'), (Join-Path $runDir 'POSTVALIDATE_REPORT.md'), (Join-Path $runDir 'Validate_Report.md')) {
+                if (Test-Path -LiteralPath $f) { Move-Item -LiteralPath $f -Destination $arch -Force -ErrorAction Stop }
+            }
+            $Script:ForeignStateNote = "Estado anterior $why, session=$($old.session_id) del $($old.started): apartado en $arch; se empieza limpio"
+        } catch {
+            $Script:ForeignStateNote = "Estado anterior $why, no se pudo apartar ($($_.Exception.Message)): se sigue con el"
+        }
+    }
+}
 # Marcas para Deploy.bat (reinicio, borrar la carpeta, herramientas a abrir): solo valen las de ESTA pasada.
 $Script:AutoRebootFlag = Join-Path $Script:StatePath 'reinicio_automatico.flag'
 Remove-Item -LiteralPath $Script:AutoRebootFlag, (Join-Path $Script:StatePath 'borrar_carpeta.flag'), (Join-Path $Script:StatePath 'herramientas.txt') -Force -ErrorAction SilentlyContinue
@@ -573,6 +603,10 @@ function Get-State {
                     $s | Add-Member -NotePropertyName $p -NotePropertyValue $default -Force
                 }
             }
+            # Equipo del state (lo usa el arranque para apartar uno copiado de otro equipo)
+            if (-not ($s.PSObject.Properties.Name -contains 'computer')) {
+                $s | Add-Member -NotePropertyName 'computer' -NotePropertyValue $env:COMPUTERNAME -Force
+            }
             return $s
         } catch {
             Write-Log "State file corrupto, regenerando: $_" 'WARN'
@@ -580,6 +614,7 @@ function Get-State {
     }
     return [pscustomobject]@{
         session_id      = $Script:SessionId
+        computer        = $env:COMPUTERNAME
         started         = (Get-Date -Format 'o')
         last_updated    = (Get-Date -Format 'o')
         source          = $Source
@@ -1023,7 +1058,10 @@ $Script:Apps = @(
         Detect=@('PDFelement','Wondershare PDFelement')
         # PDFelement* : la v10 se instala en ...\Wondershare\PDFelement10\ (sin comodin no se detectaba tras colgarse)
         FilePaths=@("$env:ProgramFiles\Wondershare\PDFelement*\PDFelement.exe","${env:ProgramFiles(x86)}\Wondershare\PDFelement*\PDFelement.exe")
-        KillOnTimeout=@('PDFelement','wshelper','WsAppService')
+        # Se cuelga en el [Run] FileAssociation.exe DESPUES de escribir "Installation process succeeded" (campo:
+        # 21-oct y 30-nov). Con esa linea en su log y 60 s sin salir, se cierra y cuenta como terminado.
+        DoneLog='Installation process succeeded'; DoneGrace=60
+        KillOnTimeout=@('PDFelement','wshelper','WsAppService','FileAssociation')
         Boost=@{ Processes=@($pdfExe, [IO.Path]::ChangeExtension($pdfExe, '.tmp')); Paths=@("$env:ProgramFiles\Wondershare","${env:ProgramFiles(x86)}\Wondershare") }
     },
     [pscustomobject]@{
@@ -1316,7 +1354,33 @@ function Test-JobDone {
     param($Job)
     if ($Job.Error) { return $true }
     if ($DryRun) { return ((Get-Date) -ge $Job.FakeEnd) }
-    return $Job.Process.HasExited
+    if ($Job.Process.HasExited) { return $true }
+    return (Test-JobLogDone $Job)
+}
+
+function Test-JobLogDone {
+    # Instalador que ya escribio en su log que termino (App.DoneLog) pero sigue vivo en un paso posterior
+    # (PDFelement: [Run] FileAssociation.exe). Pasados App.DoneGrace s se cierra su arbol y cuenta como terminado
+    # con exit 0 (Get-JobExitCode); Complete-AppJob lo valida por registro/ficheros como cualquier otro.
+    param($Job)
+    if (-not $Job.App.DoneLog -or -not $Job.LogFile -or -not $Job.Process) { return $false }
+    if (-not $Job.LogDoneAt) {
+        if ($Job.LogCheckAt -and ((Get-Date) - $Job.LogCheckAt).TotalSeconds -lt 5) { return $false }
+        $Job.LogCheckAt = Get-Date
+        if (-not (Test-Path -LiteralPath $Job.LogFile)) { return $false }
+        $hit = $false
+        try { $hit = [bool](Select-String -LiteralPath $Job.LogFile -SimpleMatch -Pattern $Job.App.DoneLog -Quiet -ErrorAction Stop) } catch {}
+        if (-not $hit) { return $false }
+        $Job.LogDoneAt = Get-Date
+    }
+    $grace = if ($Job.App.DoneGrace) { [int]$Job.App.DoneGrace } else { 60 }
+    if (((Get-Date) - $Job.LogDoneAt).TotalSeconds -lt $grace) { return $false }
+    $Job.HangInfo = Get-ProcessTreeText -RootId $Job.Process.Id
+    Write-Log "$($Job.App.Name): su log dice que termino hace $grace s y sigue en: $($Job.HangInfo). Se cierra y se da por terminado" 'WARN'
+    Stop-ProcessTree -ProcessId $Job.Process.Id
+    Stop-ProcessSafe -Names $Job.App.KillOnTimeout -WaitSec 1
+    $Job.FinishedByLog = $true
+    return $true
 }
 
 function Test-JobTimedOut {
@@ -1328,6 +1392,7 @@ function Get-JobExitCode {
     param($Job)
     if ($Job.Error) { return -99 }
     if ($DryRun) { return $Job.FakeExit }
+    if ($Job.FinishedByLog) { return 0 }   # cerrado por Test-JobLogDone: su log ya decia que habia terminado bien
     try { return $Job.Process.ExitCode } catch { return -98 }
 }
 
@@ -2280,6 +2345,7 @@ if (($Phase -in 'full','install','resume') -and -not $DryRun -and -not $NoWindow
     Write-Log 'Windows Update en segundo plano: solo controladores y firmware (sincroniza ya; los busca e instala al terminar las apps y Lenovo)' 'INFO'
 }
 
+if ($Script:ForeignStateNote) { Write-Log $Script:ForeignStateNote 'WARN' }
 $State = Get-State
 # Purga registros de apps que ya no estan en el catalogo (p.ej. 'Microsoft 365 Apps' de v4).
 $catalogNames = @($Script:Apps | ForEach-Object { $_.Name })
