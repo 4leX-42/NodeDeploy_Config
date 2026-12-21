@@ -344,29 +344,6 @@ function New-AdminOnlyAcl {
     }
     return $acl
 }
-# Tarea de borrado al reiniciar que hubiera de antes (de esta version o de una anterior, que usaba una copia en ProgramData):
-# en cada pasada real se quita siempre, sin intentar validarla; si esta pasada sigue teniendo perfiles en uso, la vuelve a
-# crear al final con la copia protegida. Lo que tuviera pendiente lo vuelve a encontrar esta pasada.
-$oldTask = Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
-$oldTaskGone = -not $oldTask
-if ($oldTask) {
-    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una pasada anterior; la pasada real la quita (y la rehace si hace falta)." 'WARN' }
-    else {
-        try {
-            Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
-            Write-Log "Quitada la tarea $($Script:PendingTaskName) anterior: $($oldTask.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })" 'WARN'
-            $oldTaskGone = $true
-        } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName) anterior: $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
-    }
-}
-# Copia vieja en ProgramData (versiones anteriores): solo con la tarea ya quitada y sin seguir enlaces
-$legacyDirs = @((Join-Path $env:ProgramData 'NodeDeploy'), (Join-Path $env:ProgramData 'NodeDeploy\formateo'))
-$legacyCopy = Join-Path $legacyDirs[1] 'Formateo.ps1'
-$legacyLinked = @($legacyDirs | Where-Object { (Test-Path -LiteralPath $_) -and ((Get-Item -LiteralPath $_ -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count
-if (-not $Simular -and $oldTaskGone -and -not $legacyLinked -and (Test-Path -LiteralPath $legacyCopy)) {
-    Remove-Item -LiteralPath $legacyCopy -Force -ErrorAction SilentlyContinue
-    Write-Log "Quitada la copia vieja $legacyCopy"
-}
 
 $me       = [Security.Principal.WindowsIdentity]::GetCurrent()
 $mySid    = $me.User.Value
@@ -375,6 +352,103 @@ $adminSid = if ($builtin) { $builtin.SID.Value } else { '' }
 $machineSidPrefix = if ($adminSid) { $adminSid -replace '-500$', '-' } else { '' }
 $sessionIsLocal = [bool]($machineSidPrefix -and $mySid.StartsWith($machineSidPrefix))
 $Script:KeepNames = @($Conservar | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+# Copia protegida del script para la tarea de SYSTEM. Carpeta en Program Files con ACL propia (SYSTEM y Administradores
+# control total, Usuarios solo lectura, sin herencia); el fichero se crea de cero para que herede esa ACL. Antes de
+# registrar la tarea se comprueba que nadie mas pueda escribir en la carpeta, en su padre ni en la copia.
+function Test-AdminOnlyWrite([string]$P) {
+    $okSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')  # SYSTEM, Administradores, TrustedInstaller
+    $item = Get-Item -LiteralPath $P -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$P es un enlace (reparse point)" }
+    $acl = Get-Acl -LiteralPath $P -ErrorAction Stop
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($okSids -notcontains $owner) { return "$P tiene como propietario $owner" }
+    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership'
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or ($rule.FileSystemRights -band $write) -eq 0) { continue }
+        # CREATOR OWNER solo heredable: afecta a lo que cree cada uno, y aqui solo pueden crear los administradores
+        if ($rule.IdentityReference.Value -eq 'S-1-3-0' -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ($okSids -notcontains $rule.IdentityReference.Value) { return "$P deja escribir a $($rule.IdentityReference.Value)" }
+    }
+    return ''
+}
+function New-ProtectedTaskCopy {
+    $dir = $Script:TaskCopyDir
+    $parent = Split-Path $dir
+    foreach ($d in @($parent, $dir)) {
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
+        # Nunca cambiar la ACL siguiendo un enlace
+        if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$d es un enlace (reparse point)" }
+    }
+    Set-Acl -LiteralPath $dir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop
+    $copy = Join-Path $dir 'Formateo.ps1'
+    if ($PSCommandPath -ne $copy) {
+        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop }
+        Copy-Item -LiteralPath $PSCommandPath -Destination $copy -ErrorAction Stop
+    }
+    foreach ($p in @($parent, $dir, $copy)) {
+        $why = Test-AdminOnlyWrite $p
+        if ($why) { throw "copia no protegida: $why" }
+    }
+    return $copy
+}
+function Test-ProfileExists([string]$Sid) {
+    [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$Sid'" -ErrorAction SilentlyContinue) -or
+        (Test-Path (Join-Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' $Sid))
+}
+function Get-PendingLabel([string]$Sid) { $n = Get-AccountName $Sid; if ($n) { $n } else { $Sid } }
+# Registra (o rehace) la tarea de arranque con la copia protegida y esos SIDs. Si falla, no deja ninguna tarea:
+# mejor sin tarea que con una de SYSTEM cuya copia no se pudo verificar.
+function Set-PendingTask([string[]]$Sids) {
+    try {
+        $copy = New-ProtectedTaskCopy
+        $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Pendientes "{1}"' -f $copy, ($Sids -join ',')
+        $reg = @{
+            TaskName  = $Script:PendingTaskName
+            TaskPath  = '\'
+            Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+            Trigger   = New-ScheduledTaskTrigger -AtStartup
+            Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+            Force     = $true
+        }
+        Register-ScheduledTask @reg -ErrorAction Stop | Out-Null
+        Write-Log "Tarea de arranque $($Script:PendingTaskName): powershell.exe $arg"
+        return [bool](Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
+    } catch {
+        Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR'
+        if (Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue) {
+            try { Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop; Write-Log "Tarea $($Script:PendingTaskName) quitada" 'WARN' }
+            catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName): $($_.Exception.Message)" 'ERROR' }
+        }
+        return $false
+    }
+}
+
+# Tarea de una pasada anterior (de esta version, o de una anterior con la copia en ProgramData): no se valida, se rehace.
+# Sus SIDs pendientes se heredan si tienen formato de SID de usuario, siguen teniendo perfil y no son la sesion actual,
+# el Administrador integrado ni una cuenta a conservar. La tarea se vuelve a crear YA con la copia protegida, para que lo
+# pendiente no se pierda aunque esta pasada se cancele, y al final se suma a lo que siga en uso.
+# La copia vieja de ProgramData no se toca: sin tarea que la lance es un fichero inerte, y borrarla dentro de un arbol
+# que un usuario controla podria seguir un enlace.
+$inheritedPending = @()
+$oldTask = Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
+if ($oldTask) {
+    $m = [regex]::Match("$($oldTask.Actions | ForEach-Object { $_.Arguments })", '-Pendientes\s+"([^"]*)"')
+    $plKeyRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $inheritedPending = @(@(if ($m.Success) { $m.Groups[1].Value -split '[,;\s]+' }) | Where-Object {
+            $_ -match '^S-1-5-21-[\d-]+$' -and $_ -ne $mySid -and $_ -ne $adminSid -and (Test-ProfileExists $_) -and
+            -not (Test-Keep (Get-AccountName $_) ((Get-ItemProperty (Join-Path $plKeyRoot $_) -ErrorAction SilentlyContinue).ProfileImagePath))
+        } | Select-Object -Unique)
+    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una pasada anterior; la pasada real la rehace con la copia protegida." 'WARN' }
+    else {
+        try {
+            Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
+            Write-Log "Quitada la tarea $($Script:PendingTaskName) anterior: $($oldTask.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })" 'WARN'
+        } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName) anterior: $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
+        if ($inheritedPending.Count -and -not (Set-PendingTask $inheritedPending)) { $Script:Unhandled++ }
+    }
+    if ($inheritedPending.Count) { Say "Pendientes de una pasada anterior (se borran al reiniciar): $(@($inheritedPending | ForEach-Object { Get-PendingLabel $_ }) -join ', ')" 'WARN' }
+}
 $cs = Get-CimInstance Win32_ComputerSystem
 $curDomain = if ($cs.PartOfDomain) { $cs.Domain.ToLower() } else { $null }
 $freeBefore = [double](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
@@ -610,6 +684,9 @@ if ($targetDomain) {
 if (-not $toDelete.Count -and -not $newName -and -not $targetDomain) {
     Write-Host ''
     if ($Script:Unhandled) { Say "RESULTADO: FALLO. Hubo $($Script:Unhandled) error(es) no previsto(s): mira el informe." 'ERROR'; Say "Informe: $Script:LogFile"; Save-ReportCopy; exit 1 }
+    if ($inheritedPending.Count -and (Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)) {
+        Say 'RESULTADO: PENDIENTE DE REINICIO. Lo de la pasada anterior se borra solo al arrancar.' 'OK'; Save-ReportCopy; exit 3
+    }
     Say 'RESULTADO: nada que hacer.' 'OK'; Save-ReportCopy; exit 5
 }
 
@@ -718,77 +795,22 @@ if ($delSids.Count) {
     }
 }
 
-# Copia protegida del script para la tarea de SYSTEM. Carpeta en Program Files con ACL propia (SYSTEM y Administradores
-# control total, Usuarios solo lectura, sin herencia); el fichero se crea de cero para que herede esa ACL. Antes de
-# registrar la tarea se comprueba que nadie mas pueda escribir en la carpeta, en su padre ni en la copia.
-function Test-AdminOnlyWrite([string]$P) {
-    $okSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')  # SYSTEM, Administradores, TrustedInstaller
-    $item = Get-Item -LiteralPath $P -Force -ErrorAction Stop
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$P es un enlace (reparse point)" }
-    $acl = Get-Acl -LiteralPath $P -ErrorAction Stop
-    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($okSids -notcontains $owner) { return "$P tiene como propietario $owner" }
-    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership'
-    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-        if ($rule.AccessControlType -ne 'Allow' -or ($rule.FileSystemRights -band $write) -eq 0) { continue }
-        # CREATOR OWNER solo heredable: afecta a lo que cree cada uno, y aqui solo pueden crear los administradores
-        if ($rule.IdentityReference.Value -eq 'S-1-3-0' -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
-        if ($okSids -notcontains $rule.IdentityReference.Value) { return "$P deja escribir a $($rule.IdentityReference.Value)" }
-    }
-    return ''
-}
-function New-ProtectedTaskCopy {
-    $dir = $Script:TaskCopyDir
-    $parent = Split-Path $dir
-    foreach ($d in @($parent, $dir)) {
-        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
-        # Nunca cambiar la ACL siguiendo un enlace
-        if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$d es un enlace (reparse point)" }
-    }
-    Set-Acl -LiteralPath $dir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop
-    $copy = Join-Path $dir 'Formateo.ps1'
-    if ($PSCommandPath -ne $copy) {
-        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop }
-        Copy-Item -LiteralPath $PSCommandPath -Destination $copy -ErrorAction Stop
-    }
-    foreach ($p in @($parent, $dir, $copy)) {
-        $why = Test-AdminOnlyWrite $p
-        if ($why) { throw "copia no protegida: $why" }
-    }
-    return $copy
-}
 
 # 3d-bis) Perfiles que siguen en uso: se borran solos al reiniciar, antes de que nadie inicie sesion. Tarea de arranque
 #         como SYSTEM con una copia protegida de este script; al terminar bien se borran la tarea y la copia.
+#         Se suman los pendientes heredados de una pasada anterior que sigan teniendo perfil.
+$pendAll = New-Object System.Collections.Generic.List[string]
+foreach ($sid in @($skipped) + @($inheritedPending | Where-Object { Test-ProfileExists $_ })) { if ($sid -and -not $pendAll.Contains($sid)) { $pendAll.Add($sid) } }
 $pendingTask = $false
-if ($skipped.Count) {
-    $names = @($toDelete | Where-Object { $skipped -contains $_.Sid } | ForEach-Object { $_.Label }) -join ', '
-    try {
-        $copy = New-ProtectedTaskCopy
-        $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Pendientes "{1}"' -f $copy, ($skipped -join ',')
-        $reg = @{
-            TaskName  = $Script:PendingTaskName
-            TaskPath  = '\'
-            Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
-            Trigger   = New-ScheduledTaskTrigger -AtStartup
-            Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-            Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-            Force     = $true
-        }
-        Register-ScheduledTask @reg -ErrorAction Stop | Out-Null
-        $pendingTask = [bool](Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
-        Write-Log "Tarea de arranque $($Script:PendingTaskName): powershell.exe $arg"
-    } catch {
-        Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR'
-        # Mejor sin tarea que con una de SYSTEM cuya copia no se pudo verificar
-        if (Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue) {
-            try { Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop; Write-Log "Tarea $($Script:PendingTaskName) quitada" 'WARN' }
-            catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName): $($_.Exception.Message)" 'ERROR' }
-        }
-        $pendingTask = $false
-    }
+if ($pendAll.Count) {
+    $names = @($pendAll | ForEach-Object { $s = $_; $l = @($toDelete | Where-Object { $_.Sid -eq $s } | ForEach-Object { $_.Label }); if ($l.Count) { $l[0] } else { Get-PendingLabel $s } }) -join ', '
+    $pendingTask = Set-PendingTask $pendAll.ToArray()
     if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
     else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
+} elseif ($inheritedPending.Count -and -not $Simular) {
+    # Lo heredado ya se ha borrado en esta pasada: la tarea sobra
+    Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Log "Pendientes heredados ya borrados; tarea $($Script:PendingTaskName) quitada"
 }
 
 # 3e) Dominio y nombre: lo ultimo (como en NodeDeploy). Con los dos a la vez, en un solo paso.
@@ -859,8 +881,8 @@ if ($newName) { Write-UiOk 'nombre del equipo' $(if ($renameOk) { "$newName al r
 if ($targetDomain) { Write-UiOk 'dominio' $(if (-not $domainOk) { "sigue $(if ($curDomain) { $curDomain } else { 'sin dominio' })" } elseif ($targetDomain -eq 'no') { 'sin dominio al reiniciar' } else { "$targetDomain al reiniciar" }) }
 Write-Log "Libre en C: antes $(Format-Size $freeBefore), despues $(Format-Size $freeAfter)"
 $restOk = (-not $vfail.Count) -and (-not $errors.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled)
-$ok = $restOk -and (-not $skipped.Count)
-$pendOnly = $restOk -and $skipped.Count -and $pendingTask
+$ok = $restOk -and (-not $pendAll.Count)
+$pendOnly = $restOk -and $pendAll.Count -and $pendingTask
 if ($ok) { Say 'RESULTADO: OK, verificado. El usuario nuevo entra con su cuenta y Windows le crea un perfil limpio.' 'OK' }
 elseif ($pendOnly) { Say 'RESULTADO: PENDIENTE DE REINICIO. Lo que seguia en uso se borra solo al arrancar; despues el equipo queda listo.' 'OK' }
 else {
