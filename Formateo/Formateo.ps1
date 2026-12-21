@@ -424,30 +424,47 @@ function Set-PendingTask([string[]]$Sids) {
     }
 }
 
-# Tarea de una pasada anterior (de esta version, o de una anterior con la copia en ProgramData): no se valida, se rehace.
-# Sus SIDs pendientes se heredan si tienen formato de SID de usuario, siguen teniendo perfil y no son la sesion actual,
-# el Administrador integrado ni una cuenta a conservar. La tarea se vuelve a crear YA con la copia protegida, para que lo
-# pendiente no se pierda aunque esta pasada se cancele, y al final se suma a lo que siga en uso.
-# La copia vieja de ProgramData no se toca: sin tarea que la lance es un fichero inerte, y borrarla dentro de un arbol
-# que un usuario controla podria seguir un enlace.
-$inheritedPending = @()
+# Tarea de una pasada anterior. Solo se fia de la propia: principal SYSTEM como cuenta de servicio (una cuenta normal no
+# puede registrarla), una sola accion powershell.exe con exactamente la linea que genera Set-PendingTask y la copia
+# protegida intacta. Esa (decision de un administrador) se deja como esta mientras esta pasada no borre cuentas; si las
+# borra, manda lo que se decide ahora: se sustituye por lo que siga en uso (o se quita). Cualquier otra (de una version
+# anterior con la copia en ProgramData, o creada por otro) se quita al momento sin heredar nada de su texto: sus perfiles,
+# si siguen, salen en la lista y decide esta pasada. La copia vieja de ProgramData no se toca: sin tarea que la lance es
+# inerte, y borrarla dentro de un arbol que un usuario controla podria seguir un enlace.
+$ownTask = $false
+$ownPending = @()
+$Script:ForeignTaskRemoved = $false
 $oldTask = Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
 if ($oldTask) {
-    $m = [regex]::Match("$($oldTask.Actions | ForEach-Object { $_.Arguments })", '-Pendientes\s+"([^"]*)"')
-    $plKeyRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-    $inheritedPending = @(@(if ($m.Success) { $m.Groups[1].Value -split '[,;\s]+' }) | Where-Object {
-            $_ -match '^S-1-5-21-[\d-]+$' -and $_ -ne $mySid -and $_ -ne $adminSid -and (Test-ProfileExists $_) -and
-            -not (Test-Keep (Get-AccountName $_) ((Get-ItemProperty (Join-Path $plKeyRoot $_) -ErrorAction SilentlyContinue).ProfileImagePath))
-        } | Select-Object -Unique)
-    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una pasada anterior; la pasada real la rehace con la copia protegida." 'WARN' }
-    else {
+    $copyPath = Join-Path $Script:TaskCopyDir 'Formateo.ps1'
+    $pattern = '^-NoProfile -ExecutionPolicy Bypass -File "' + [regex]::Escape($copyPath) + '" -Pendientes "(S-1-[\d-]+(?:,S-1-[\d-]+)*)"$'
+    $oldActs = @($oldTask.Actions)
+    $m = if ($oldActs.Count -eq 1) { [regex]::Match("$($oldActs[0].Arguments)", $pattern) } else { $null }
+    $copyOk = $false
+    try { $copyOk = (Test-Path -LiteralPath $copyPath) -and -not (Test-AdminOnlyWrite $copyPath) } catch { $copyOk = $false }
+    $ownTask = [bool]($m -and $m.Success -and "$($oldActs[0].Execute)" -eq 'powershell.exe' -and $copyOk -and
+        @('SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') -contains "$($oldTask.Principal.UserId)" -and "$($oldTask.Principal.LogonType)" -eq 'ServiceAccount')
+    if ($ownTask) {
+        $ownPending = @($m.Groups[1].Value -split ',' | Where-Object { Test-ProfileExists $_ })
+        Write-Log "Tarea $($Script:PendingTaskName) de una pasada anterior (propia): $($oldActs[0].Arguments)"
+        if ($ownPending.Count) { Say "Ya hay borrado programado al reiniciar, de una pasada anterior: $(@($ownPending | ForEach-Object { Get-PendingLabel $_ }) -join ', '). Si esta pasada borra cuentas, manda lo que elijas ahora." 'WARN' }
+    } elseif ($Simular) {
+        Say "Hay una tarea $($Script:PendingTaskName) que no es de esta version; la pasada real la quita (sus perfiles, si siguen, salen en la lista)." 'WARN'
+    } else {
         try {
             Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
-            Write-Log "Quitada la tarea $($Script:PendingTaskName) anterior: $($oldTask.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })" 'WARN'
-        } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName) anterior: $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
-        if ($inheritedPending.Count -and -not (Set-PendingTask $inheritedPending)) { $Script:Unhandled++ }
+            $Script:ForeignTaskRemoved = $true
+            Write-Log "Quitada la tarea $($Script:PendingTaskName) que no es de esta version: $($oldTask.Principal.UserId) | $($oldActs | ForEach-Object { "$($_.Execute) $($_.Arguments)" })" 'WARN'
+            Say "Quitada una tarea $($Script:PendingTaskName) antigua o ajena; sus perfiles, si siguen, salen en la lista." 'WARN'
+        } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName): $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
     }
-    if ($inheritedPending.Count) { Say "Pendientes de una pasada anterior (se borran al reiniciar): $(@($inheritedPending | ForEach-Object { Get-PendingLabel $_ }) -join ', ')" 'WARN' }
+}
+# Para los mensajes de salida sin cambios: lo que si ha pasado o sigue programado
+function Get-StateNote {
+    $n = ''
+    if ($Script:ForeignTaskRemoved) { $n += ' Solo se quito la tarea antigua de borrado al reiniciar.' }
+    if ($ownPending.Count) { $n += " Sigue programado el borrado al reiniciar de: $(@($ownPending | ForEach-Object { Get-PendingLabel $_ }) -join ', ')." }
+    return $n
 }
 $cs = Get-CimInstance Win32_ComputerSystem
 $curDomain = if ($cs.PartOfDomain) { $cs.Domain.ToLower() } else { $null }
@@ -540,7 +557,7 @@ if ($Si) {
     if ($Dominio) { Say 'El cambio de dominio pide credenciales: no va con -Si.' 'ERROR'; exit 2 }
     $acts = @(1) + @(if ($NuevoNombre) { 2 })
 } else {
-    if ([Console]::IsInputRedirected) { Say 'Sin consola para preguntar y sin -Si: no se cambia nada.' 'WARN'; exit 5 }
+    if ([Console]::IsInputRedirected) { Say "Sin consola para preguntar y sin -Si: no se cambia nada.$(Get-StateNote)" 'WARN'; exit 5 }
     Write-UiRule 'que hago'
     Write-UiOption '1' 'borrar cuentas y perfiles de usuarios anteriores'
     Write-UiOption '2' 'cambiar el nombre del equipo' "(ahora $env:COMPUTERNAME)"
@@ -551,7 +568,7 @@ if ($Si) {
     while ($null -eq $sel) {
         $txt = Read-UiText 'una o varias (p. ej. 1 o 1,2,3)'
         if (-not $txt) { continue }   # Enter suelto (o una tecla que llego antes): se vuelve a preguntar
-        if ($txt -eq '0') { Say 'Salir: no se ha cambiado nada.' 'WARN'; exit 5 }
+        if ($txt -eq '0') { Say "Salir: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
         $sel = ConvertFrom-Selection $txt 3
         if ($null -eq $sel) { Write-UiWarn 'escribe 1, 2, 3 (o varias separadas por coma) o 0' }
     }
@@ -684,7 +701,14 @@ if ($targetDomain) {
 if (-not $toDelete.Count -and -not $newName -and -not $targetDomain) {
     Write-Host ''
     if ($Script:Unhandled) { Say "RESULTADO: FALLO. Hubo $($Script:Unhandled) error(es) no previsto(s): mira el informe." 'ERROR'; Say "Informe: $Script:LogFile"; Save-ReportCopy; exit 1 }
-    if ($inheritedPending.Count -and (Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)) {
+    if ($ownTask -and $acts -contains 1 -and -not $Simular) {
+        # Se ha decidido sobre las cuentas y no se borra ninguna: tampoco las de la pasada anterior
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        if ($ownPending.Count) { Say "Cancelado el borrado al reiniciar de la pasada anterior: $(@($ownPending | ForEach-Object { Get-PendingLabel $_ }) -join ', ')." 'WARN' }
+        Write-Log "Tarea $($Script:PendingTaskName) de la pasada anterior quitada: en esta no se borra ninguna cuenta"
+        $ownPending = @()
+    }
+    if ($ownPending.Count) {
         Say 'RESULTADO: PENDIENTE DE REINICIO. Lo de la pasada anterior se borra solo al arrancar.' 'OK'; Save-ReportCopy; exit 3
     }
     Say 'RESULTADO: nada que hacer.' 'OK'; Save-ReportCopy; exit 5
@@ -694,7 +718,7 @@ if (-not $toDelete.Count -and -not $newName -and -not $targetDomain) {
 if (-not $Si -and (($opt -eq '2' -and $toDelete.Count) -or $targetDomain)) {
     Write-Host ''
     if ($toDelete.Count) { Write-Host '  Lo borrado no se puede recuperar.' -ForegroundColor Red }
-    if ((Read-UiText 'escribe SI para aplicar lo de arriba (otra cosa cancela)') -cne 'SI') { Say 'Cancelado: no se ha cambiado nada.' 'WARN'; exit 5 }
+    if ((Read-UiText 'escribe SI para aplicar lo de arriba (otra cosa cancela)') -cne 'SI') { Say "Cancelado: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
 }
 Write-Log 'Confirmado'
 Write-UiRule 'aplicando'
@@ -798,19 +822,24 @@ if ($delSids.Count) {
 
 # 3d-bis) Perfiles que siguen en uso: se borran solos al reiniciar, antes de que nadie inicie sesion. Tarea de arranque
 #         como SYSTEM con una copia protegida de este script; al terminar bien se borran la tarea y la copia.
-#         Se suman los pendientes heredados de una pasada anterior que sigan teniendo perfil.
-$pendAll = New-Object System.Collections.Generic.List[string]
-foreach ($sid in @($skipped) + @($inheritedPending | Where-Object { Test-ProfileExists $_ })) { if ($sid -and -not $pendAll.Contains($sid)) { $pendAll.Add($sid) } }
+#         Si esta pasada ha borrado cuentas, manda lo que se ha decidido ahora: la tarea propia de una pasada anterior se
+#         sustituye por lo que siga en uso, o se quita. Si no ha borrado cuentas (solo nombre o dominio), sigue la de antes.
+$pendAll = @()
 $pendingTask = $false
-if ($pendAll.Count) {
-    $names = @($pendAll | ForEach-Object { $s = $_; $l = @($toDelete | Where-Object { $_.Sid -eq $s } | ForEach-Object { $_.Label }); if ($l.Count) { $l[0] } else { Get-PendingLabel $s } }) -join ', '
-    $pendingTask = Set-PendingTask $pendAll.ToArray()
-    if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
-    else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
-} elseif ($inheritedPending.Count -and -not $Simular) {
-    # Lo heredado ya se ha borrado en esta pasada: la tarea sobra
-    Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Log "Pendientes heredados ya borrados; tarea $($Script:PendingTaskName) quitada"
+if ($acts -contains 1) {
+    $pendAll = @($skipped)
+    if ($pendAll.Count) {
+        $names = @($toDelete | Where-Object { $skipped -contains $_.Sid } | ForEach-Object { $_.Label }) -join ', '
+        $pendingTask = Set-PendingTask $pendAll
+        if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
+        else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
+    } elseif ($ownTask) {
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Log "Tarea $($Script:PendingTaskName) de la pasada anterior quitada: en esta no queda nada en uso"
+    }
+} elseif ($ownPending.Count) {
+    $pendAll = $ownPending
+    $pendingTask = [bool](Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
 }
 
 # 3e) Dominio y nombre: lo ultimo (como en NodeDeploy). Con los dos a la vez, en un solo paso.
