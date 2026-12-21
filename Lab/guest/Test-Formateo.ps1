@@ -1,6 +1,6 @@
 <#
-    Se ejecuta DENTRO de la VM (nunca en el host): monta un equipo "usado" y prueba Reacondicionar\Reacondicionar.ps1.
-    Espera el script en C:\LabRun\Reacondicionar (lo copia el host).
+    Se ejecuta DENTRO de la VM (nunca en el host): monta un equipo "usado" y prueba Formateo\Formateo.ps1.
+    Espera el script en C:\LabRun\Formateo (lo copia el host).
     Montaje: cuentas locales ana.prueba (en Administradores), luis.prueba y carla.prueba con perfil creado
     (CreateProfile, sin iniciar sesion), sinperfil.prueba sin perfil, ficheros en sus escritorios, una union dentro
     del perfil de luis y otra en una carpeta suelta C:\Users\viejo.TEMP que apuntan FUERA (C:\LabRun\fuera*: no deben
@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Continue'
 $out = 'C:\LabRun\reacond'
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-$ps1 = 'C:\LabRun\Reacondicionar\Reacondicionar.ps1'
+$ps1 = 'C:\LabRun\Formateo\Formateo.ps1'
 $checks = [ordered]@{}
 function Chk([string]$Name, [bool]$Ok) { $checks[$Name] = $Ok; Add-Content "$out\test.txt" ("{0} {1}" -f $(if ($Ok) { '[OK]  ' } else { '[FAIL]' }), $Name) }
 
@@ -85,7 +85,7 @@ Chk "pasada 2: nombre pendiente LAB-NUEVO (es $pending)" ($pending -eq 'LAB-NUEV
 Chk "pasada 3 (repetir): sin cambios, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
 Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
-Copy-Item 'C:\ProgramData\NodeDeploy\reacondicionar\*.txt' $out -ErrorAction SilentlyContinue
+Copy-Item 'C:\ProgramData\NodeDeploy\formateo\*.txt' $out -ErrorAction SilentlyContinue
 $all = -not ($checks.Values -contains $false)
 [ordered]@{ ok = $all; checks = $checks } | ConvertTo-Json -Depth 3 | Set-Content "$out\result.json" -Encoding UTF8
 Compress-Archive -Path "$out\*" -DestinationPath 'C:\LabRun\reacond.zip' -Force

@@ -1,25 +1,25 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 REM ============================================================
-REM  NodeDeploy - Reacondicionar (portatil usado -> usuario nuevo)
+REM  NodeDeploy - Formateo (portatil usado -> usuario nuevo)
 REM  Carpeta aparte: basta con esta carpeta (no hace falta el resto de NodeDeploy).
 REM  Acciones opcionales (una o varias): 1 borrar cuentas y perfiles de usuarios anteriores
 REM  (1 = todo, 2 = elegir), 2 cambiar el nombre del equipo, 3 cambiar de dominio (menu de
-REM  sedes de Dominios.txt, como NodeDeploy). Detalle: Reacondicionar.ps1.
+REM  sedes de Dominios.txt, como NodeDeploy). Detalle: Formateo.ps1.
 REM  Uso:
-REM     Pincha_pa_reacondicionar.bat                    -> menu, aplicar, verificar y reiniciar
-REM     Pincha_pa_reacondicionar.bat simular            -> solo ensena lo que encuentra
-REM  Parametros extra (se pasan tal cual a Reacondicionar.ps1), p.ej.:
-REM     Pincha_pa_reacondicionar.bat -Conservar juan.perez   (no proponer ese perfil; varios: a,b)
-REM     Pincha_pa_reacondicionar.bat -NuevoNombre AND-JuanPerez
-REM     Pincha_pa_reacondicionar.bat -Dominio 2              (sede 2 de Dominios.txt; o empresa.local / no)
-REM     Pincha_pa_reacondicionar.bat -SinReinicio            (no reiniciar al terminar)
+REM     Pincha_pa_formatear.bat                    -> menu, aplicar, verificar y reiniciar
+REM     Pincha_pa_formatear.bat simular            -> solo ensena lo que encuentra
+REM  Parametros extra (se pasan tal cual a Formateo.ps1), p.ej.:
+REM     Pincha_pa_formatear.bat -Conservar juan.perez   (no proponer ese perfil; varios: a,b)
+REM     Pincha_pa_formatear.bat -NuevoNombre AND-JuanPerez
+REM     Pincha_pa_formatear.bat -Dominio 2              (sede 2 de Dominios.txt; o empresa.local / no)
+REM     Pincha_pa_formatear.bat -SinReinicio            (no reiniciar al terminar)
 REM  Con la sesion del Administrador local, desde el disco o su escritorio (no el de un usuario a borrar).
 REM ============================================================
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
-set "PS1=%SCRIPT_DIR%\Reacondicionar.ps1"
+set "PS1=%SCRIPT_DIR%\Formateo.ps1"
 set "STATE_DIR=%SCRIPT_DIR%\informes"
 set "ALL_ARGS=%*"
 
@@ -46,7 +46,7 @@ if defined EXTRA (
 
 echo.
 echo ============================================================
-echo   NodeDeploy - Reacondicionar %SIM% %EXTRA%
+echo   NodeDeploy - Formateo %SIM% %EXTRA%
 echo   Equipo: %COMPUTERNAME%   Usuario: %USERNAME%
 echo   Fecha: %DATE% %TIME%
 echo ============================================================
@@ -64,7 +64,7 @@ if errorlevel 1 (
 )
 
 if not exist "%PS1%" (
-    echo [FATAL] No se encontro Reacondicionar.ps1 al lado de este .bat: !SCRIPT_DIR!
+    echo [FATAL] No se encontro Formateo.ps1 al lado de este .bat: !SCRIPT_DIR!
     set "RC=2"
     goto :END
 )
@@ -87,7 +87,7 @@ if "!RC!"=="0" (
 ) else (
     echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
 )
-echo   Informe: %ProgramData%\NodeDeploy\reacondicionar\
+echo   Informe: %ProgramData%\NodeDeploy\formateo\
 if "!RC!"=="0" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 echo ============================================================
 
@@ -100,11 +100,11 @@ if not "!RC!"=="0" goto :END
 if "!NOREBOOT!"=="1" goto :OK_END
 echo.
 echo [STEP] Reinicio en 15 s. Para cancelarlo: shutdown /a
-shutdown /r /t 15 /c "NodeDeploy: reacondicionado. Reinicio en 15 s. Para cancelar: shutdown /a" >nul 2>&1
+shutdown /r /t 15 /c "NodeDeploy: formateado. Reinicio en 15 s. Para cancelar: shutdown /a" >nul 2>&1
 set "SD_RC=!ERRORLEVEL!"
 if "!SD_RC!"=="1190" (
     shutdown /a >nul 2>&1
-    shutdown /r /t 15 /c "NodeDeploy: reacondicionado. Reinicio en 15 s. Para cancelar: shutdown /a" >nul 2>&1
+    shutdown /r /t 15 /c "NodeDeploy: formateado. Reinicio en 15 s. Para cancelar: shutdown /a" >nul 2>&1
     set "SD_RC=!ERRORLEVEL!"
 )
 if not "!SD_RC!"=="0" (
@@ -122,7 +122,7 @@ call :SELF_CLEAN
 exit /b 0
 
 REM ---- Todo bien: si esta carpeta esta en un escritorio de C:, se borra (el usuario nuevo no la ve). ----
-REM      En el disco externo no se toca. El informe queda en %ProgramData%\NodeDeploy\reacondicionar\.
+REM      En el disco externo no se toca. El informe queda en %ProgramData%\NodeDeploy\formateo\.
 :SELF_CLEAN
 REM Solo una SUBcarpeta de un escritorio (...\Desktop\Algo); nunca el propio escritorio
 set "NODESK=!SCRIPT_DIR:\Desktop\=!"
@@ -135,8 +135,8 @@ start "" /min cmd /c "timeout /t 3 /nobreak >nul & rd /s /q "!SCRIPT_DIR!""
 exit /b 0
 
 :OPEN_LOG
-set "LOGDIR=%ProgramData%\NodeDeploy\reacondicionar"
-for /f "delims=" %%F in ('dir /b /o-d "!LOGDIR!\Reacondicionar_*.txt" 2^>nul') do (
+set "LOGDIR=%ProgramData%\NodeDeploy\formateo"
+for /f "delims=" %%F in ('dir /b /o-d "!LOGDIR!\Formateo_*.txt" 2^>nul') do (
     echo   Abriendo el informe: !LOGDIR!\%%F
     start "" notepad.exe "!LOGDIR!\%%F"
     exit /b 0
