@@ -95,16 +95,15 @@ $logW = @($logAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdent
 Chk 'pasada 3: informes en Program Files, sin escritura para usuarios' ((Test-Path "$logDir\Formateo_*.txt") -and -not $logW.Count)
 Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
-# 3b) Pendiente heredado: tarea vieja (ProgramData) con el SID de un perfil que sigue existiendo y una pasada que se corta
-#     antes de borrar nada (sin consola y sin -Si): lo pendiente no se pierde, la tarea pasa a la copia protegida
+# 3b) Tarea que no es la propia (copia en ProgramData) con el SID de un perfil que existe, y una pasada que se corta antes
+#     de borrar nada (sin consola y sin -Si): se quita sin heredar nada de su texto; el perfil sigue y sale en la lista
 $her = New-TestUser 'herencia.prueba'
 Register-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -File `"$legacy`" -Pendientes `"$($her.Sid)`"") -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal (New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount) -Force | Out-Null
-'' | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 *> "$out\pasada3b_heredado.txt"
+'' | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 *> "$out\pasada3b_ajena.txt"
 Chk "pasada 3b: cortada sin consola, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
-$st3 = Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue
-$copyPs1 = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\Formateo.ps1'
-Chk 'pasada 3b: la tarea sigue, con el SID heredado y la copia protegida' ([bool]$st3 -and ("$($st3.Actions[0].Arguments)" -match [regex]::Escape($her.Sid)) -and ("$($st3.Actions[0].Arguments)" -match [regex]::Escape($copyPs1)) -and ("$($st3.Actions[0].Arguments)" -notmatch 'ProgramData'))
-Chk 'pasada 3b: el perfil heredado sigue (no se ha borrado nada)' (Test-Path $her.Path)
+Chk 'pasada 3b: tarea ajena quitada y no rehecha' (-not (Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue))
+Chk 'pasada 3b: el perfil sigue (no se ha borrado nada)' (Test-Path $her.Path)
+Chk 'pasada 3b: lo avisa al salir' ([bool](Select-String "$out\pasada3b_ajena.txt" -Pattern 'tarea antigua' -Quiet))
 
 # 4) Perfil en uso (su NTUSER.DAT cargado, como cuando Windows no lo suelta tras cerrar sesion): exit 3 y tarea de
 #    arranque; al lanzar la tarea (como al arrancar) borra el perfil y se quita sola
@@ -130,6 +129,12 @@ Chk 'pasada 4: carpeta de la copia sin herencia, de Administradores y sin escrit
 Chk 'pasada 4: el heredado (sin cargar) se borra en la pasada y sale de la tarea' ((-not (Test-Path $her.Path)) -and (-not (Get-LocalUser -Name 'herencia.prueba' -ErrorAction SilentlyContinue)) -and ("$($st.Actions[0].Arguments)" -notmatch [regex]::Escape($her.Sid)))
 Chk 'pasada 4: cuenta del perfil en uso desactivada' (-not (Get-LocalUser -Name 'pend.prueba').Enabled)
 Chk 'pasada 4: el perfil en uso sigue (no se fuerza)' (Test-Path $pend.Path)
+# 4b) Con la tarea propia ya puesta, una pasada que se corta no la toca (decision de admin de la pasada anterior)
+$argsBefore = "$((Get-ScheduledTask -TaskName $task).Actions[0].Arguments)"
+'' | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 *> "$out\pasada4b_propia.txt"
+Chk "pasada 4b: cortada sin consola, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
+$st4b = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+Chk 'pasada 4b: la tarea propia sigue igual y lo avisa' ([bool]$st4b -and "$($st4b.Actions[0].Arguments)" -eq $argsBefore -and [bool](Select-String "$out\pasada4b_propia.txt" -Pattern 'Sigue programado' -Quiet))
 [gc]::Collect(); & reg.exe unload "HKU\$($pend.Sid)" 2>&1 | Out-Null
 Start-ScheduledTask -TaskName $task
 for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
