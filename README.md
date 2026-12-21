@@ -48,11 +48,11 @@ Formateo "a nivel usuario": no formatea el disco, borra lo de los usuarios anter
 | Nombre o dominio sin preguntarlos | `-NuevoNombre AND-JuanPerez` / `-Dominio 2` (sede 2), `-Dominio empresa.local` o `-Dominio no` |
 | Sin reinicio al terminar | `Pincha_pa_formatear.bat -SinReinicio` |
 
-Informe: `C:\ProgramData\NodeDeploy\formateo\` y copia en `Formateo\informes\`. Si un perfil sigue en uso, sale `PARTIAL`: reinicia y vuelve a lanzarlo (es repetible).
+Informe: `C:\ProgramData\NodeDeploy\formateo\` y copia en `Formateo\informes\`. Si un perfil sigue en uso tras cerrar su sesión (Windows tarda en soltarlo), sale `PENDIENTE DE REINICIO`: una tarea de arranque lo borra al reiniciar, antes de que nadie inicie sesión, y se quita sola (informe aparte en la misma carpeta). Si el equipo perdió la relación de confianza con el dominio, lo avisa: se borra igual y se arregla con la opción 3 o `Test-ComputerSecureChannel -Repair`.
 
 **Por qué no Sysprep**: Microsoft no lo soporta en un Windows ya desplegado (solo para crear imágenes), saca el equipo del dominio, falla si se quitaron apps de la Store (lo hace `Optimize.ps1`) y, si falla una vez, ese Windows ya no admite otro Sysprep.
 
-Probado en el laboratorio el borrado y el nombre: `Lab\guest\Test-Formateo.ps1`. El cambio de dominio usa `Add-Computer` / `Remove-Computer` como el cierre de NodeDeploy y no tiene prueba de laboratorio (la VM no tiene dominio).
+Probado en el laboratorio el borrado, el nombre y el perfil en uso: `pwsh -File Lab\Test-FormateoLab.ps1` (devuelve una línea: `OK n/n` o lo que falla). El cambio de dominio usa `Add-Computer` / `Remove-Computer` como el cierre de NodeDeploy y no tiene prueba de laboratorio (la VM no tiene dominio).
 </details>
 
 ## <img src="https://api.iconify.design/lucide/laptop.svg?color=%238b949e" width="18" align="top"> Equipos

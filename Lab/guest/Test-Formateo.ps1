@@ -6,7 +6,7 @@
     del perfil de luis y otra en una carpeta suelta C:\Users\viejo.TEMP que apuntan FUERA (C:\LabRun\fuera*: no deben
     borrarse), tarea programada con el SID de luis en el nombre y entrada .bak del registro de perfiles.
     Pasadas: 1) -Simular (no cambia nada); 2) -Si -Conservar carla.prueba -NuevoNombre LAB-NUEVO (borra cuentas y
-    perfiles, renombra); 3) repetir no rompe nada. Resultado en C:\LabRun\reacond\result.json + informes.
+    perfiles, renombra); 3) repetir no rompe nada; 4) perfil en uso: exit 3, tarea de arranque que lo borra y se quita sola. Resultado en C:\LabRun\reacond\result.json + informes.
     Solo ASCII.
 #>
 $ErrorActionPreference = 'Continue'
@@ -84,6 +84,29 @@ Chk "pasada 2: nombre pendiente LAB-NUEVO (es $pending)" ($pending -eq 'LAB-NUEV
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada3_repetir.txt"
 Chk "pasada 3 (repetir): sin cambios, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
 Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
+
+# 4) Perfil en uso (su NTUSER.DAT cargado, como cuando Windows no lo suelta tras cerrar sesion): exit 3 y tarea de
+#    arranque; al lanzar la tarea (como al arrancar) borra el perfil y se quita sola
+$task = 'NodeDeploy-Formateo-Pendientes'
+$pend = New-TestUser 'pend.prueba'
+& reg.exe load "HKU\$($pend.Sid)" "$($pend.Path)\NTUSER.DAT" 2>&1 | Out-Null
+$isLoaded = [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'").Loaded
+Chk "pasada 4: montaje perfil en uso (Loaded=$isLoaded)" $isLoaded
+$t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada4_en_uso.txt" }
+$rc4 = $LASTEXITCODE
+Add-Content "$out\test.txt" ("       pasada 4 tardo {0:N1} s" -f $t.TotalSeconds)
+Chk "pasada 4: exit 3 pendiente de reinicio (fue $rc4)" ($rc4 -eq 3)
+$st = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+Chk 'pasada 4: tarea de arranque como SYSTEM con el SID' ([bool]$st -and ("$($st.Actions[0].Arguments)" -match [regex]::Escape($pend.Sid)) -and ("$($st.Principal.UserId)" -match 'SYSTEM') -and (@($st.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -eq 1))
+Chk 'pasada 4: copia del script en ProgramData' (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1')
+Chk 'pasada 4: el perfil en uso sigue (no se fuerza)' (Test-Path $pend.Path)
+[gc]::Collect(); & reg.exe unload "HKU\$($pend.Sid)" 2>&1 | Out-Null
+Start-ScheduledTask -TaskName $task
+for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
+Chk 'pasada 4: la tarea se quita sola al terminar' (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue))
+Chk 'pasada 4: perfil, carpeta y cuenta de pend.prueba borrados' ((-not (Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'")) -and (-not (Test-Path $pend.Path)) -and (-not (Get-LocalUser -Name 'pend.prueba' -ErrorAction SilentlyContinue)))
+Chk 'pasada 4: la copia del script se borra' (-not (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'))
+Chk 'pasada 4: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
 Copy-Item 'C:\ProgramData\NodeDeploy\formateo\*.txt' $out -ErrorAction SilentlyContinue
 $all = -not ($checks.Values -contains $false)

@@ -36,6 +36,7 @@
       -Dominio <d>         dominio sin el menu (empresa.local, numero de Dominios.txt o "no"); las credenciales se piden.
       -StatePath <dir>     donde dejar copia del informe (el .bat pasa la carpeta informes\ de al lado).
     Salida: 0 = hecho y verificado (el .bat reinicia), 1 = parcial, 2 = no se puede, 4 = sin administrador,
+    3 = pendiente de reinicio (un perfil seguia en uso: se borra solo al arrancar; el .bat reinicia),
     5 = cancelado o nada que hacer, 10 = simulacion. Informe: C:\ProgramData\NodeDeploy\formateo\.
 
     Solo ASCII: Windows PowerShell 5.1 lee los .ps1 sin BOM como ANSI (los simbolos de la consola van por codigo).
@@ -48,6 +49,7 @@ param(
     [string]$NuevoNombre,
     [string]$Dominio,
     [string]$StatePath,
+    [string]$Pendientes,   # interno: SIDs que borra la tarea de arranque (la programa el propio script)
     [switch]$SinReinicio   # lo interpreta Pincha_pa_formatear.bat (aqui no hace nada)
 )
 
@@ -130,7 +132,13 @@ function Remove-FolderSafe([string]$Path) {
     return -not (Test-Path -LiteralPath $Path)
 }
 function Get-AccountName([string]$Sid) {
-    try { return (New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value } catch { return $null }
+    try { return (New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value }
+    catch {
+        # "Error en la relacion de confianza...": el equipo perdio el canal seguro con el dominio (se avisa una vez)
+        if ("$($_.Exception.InnerException.Message) $($_.Exception.Message)" -match 'confianza|trust') { $Script:TrustBroken = $true }
+        if ($Error.Count) { $Error.RemoveAt(0) }   # esperado: no ensuciar la lista de errores del informe
+        return $null
+    }
 }
 function Test-Keep([string]$Account, [string]$Folder) {
     foreach ($c in $Script:KeepNames) {
@@ -261,12 +269,49 @@ $Script:DeleteWorker = {
 
 # Cualquier error no previsto queda en el informe y en pantalla, y el resultado deja de ser OK
 $Script:Unhandled = 0
+$Script:TrustBroken = $false
+$Script:PendingTaskName = 'NodeDeploy-Formateo-Pendientes'
+$Error.Clear()
 trap {
     $Script:Unhandled++
     Write-Log ('ERROR NO PREVISTO: {0} | {1}' -f $_.Exception.Message, ($_.InvocationInfo.PositionMessage -replace '\s+', ' ')) 'ERROR'
     Write-Host "  x Error no previsto: $($_.Exception.Message) (detalle en el informe)" -ForegroundColor Red
     continue
 }
+
+#region Modo de arranque (-Pendientes): lo lanza la tarea NodeDeploy-Formateo-Pendientes como SYSTEM, antes de que nadie
+#        inicie sesion, para los perfiles que seguian en uso. Sin preguntas; informe propio en ProgramData.
+if ($Pendientes) {
+    $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    Write-Log "Formateo.ps1 (arranque) | equipo $env:COMPUTERNAME | usuario $env:USERNAME | pendientes: $Pendientes"
+    $left = 0
+    foreach ($sid in @($Pendientes -split '[,;\s]+' | Where-Object { $_ -match '^S-1-[\d-]+$' })) {
+        $prof = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue | Where-Object { $_.SID -eq $sid } | Select-Object -First 1
+        $path = if ($prof) { $prof.LocalPath } else { (Get-ItemProperty (Join-Path $plKey $sid) -ErrorAction SilentlyContinue).ProfileImagePath }
+        $acct = Get-AccountName $sid
+        $name = if ($acct) { $acct } else { $sid }
+        if (-not $path) { Write-Log "$($name): ya no tiene perfil" 'OK'; continue }
+        $bak = Join-Path $plKey "$sid.bak"
+        if (Test-Path $bak) { Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }
+        $localSid = if (Get-LocalUser -SID $sid -ErrorAction Ignore) { $sid } else { '' }
+        $res = & $Script:DeleteWorker 'perfil' $sid $path $localSid $plKey
+        foreach ($note in $res.Notes) { Write-Log "$($name): $note" 'WARN' }
+        $still = @()
+        if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue) { $still += 'sigue el perfil' }
+        if (Test-Path -LiteralPath $path) { $still += "queda la carpeta $path" }
+        if ($res.Status -eq 'ok' -and -not $still.Count) { Write-Log "$($name): perfil borrado ($path)" 'OK' }
+        else { $left++; Write-Log "$($name): no se pudo borrar ($($res.Status) $($still -join ', '))" 'ERROR' }
+    }
+    if (-not $left) {
+        Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Log "RESULTADO: OK. Perfiles pendientes borrados; tarea $($Script:PendingTaskName) quitada." 'OK'
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+    Write-Log "RESULTADO: PARCIAL ($left sin borrar). La tarea se queda y lo reintenta en el proximo arranque." 'WARN'
+    exit 1
+}
+#endregion
 
 Write-Log "Formateo.ps1 | equipo $env:COMPUTERNAME | usuario $env:USERDOMAIN\$env:USERNAME | Simular=$Simular Si=$Si Conservar=$($Conservar -join ',') NuevoNombre=$NuevoNombre Dominio=$Dominio"
 Write-UiRule 'formateo para otro usuario'
@@ -306,10 +351,11 @@ function Find-Accounts {
     foreach ($prof in $profiles) {
         $acct  = Get-AccountName $prof.SID
         $local = $locals | Where-Object { $_.SID.Value -eq $prof.SID } | Select-Object -First 1
-        $label = if ($acct) { $acct } else { '(cuenta que ya no existe) ' + (Split-Path $prof.LocalPath -Leaf) }
+        $isMachine = [bool]($machineSidPrefix -and $prof.SID.StartsWith($machineSidPrefix))
+        $label = if ($acct) { $acct } elseif ($Script:TrustBroken -and -not $isMachine -and $prof.SID -like 'S-1-5-21-*') { '(dominio, sin resolver) ' + (Split-Path $prof.LocalPath -Leaf) } else { '(cuenta que ya no existe) ' + (Split-Path $prof.LocalPath -Leaf) }
         $why = & $skipReason $prof.SID $acct $prof.LocalPath
         if ($why) { $kept.Add("$label ($why)"); continue }
-        $kind = if ($local) { 'cuenta local + perfil' } elseif ($prof.SID -match '^S-1-12-1-') { 'perfil (cuenta de Entra: no se toca)' } elseif ($acct) { 'perfil (cuenta de dominio: no se toca)' } else { 'perfil huerfano' }
+        $kind = if ($local) { 'cuenta local + perfil' } elseif ($prof.SID -match '^S-1-12-1-') { 'perfil (cuenta de Entra: no se toca)' } elseif ($acct -or $label -like '(dominio*') { 'perfil (cuenta de dominio: no se toca)' } else { 'perfil huerfano' }
         $items.Add([pscustomobject]@{ Label = $label; Kind = $kind; Sid = $prof.SID; Path = $prof.LocalPath; Local = $local; Loaded = [bool]$prof.Loaded
                                       LastUse = $prof.LastUseTime; Bytes = (Get-FolderBytes $prof.LocalPath) })
     }
@@ -398,6 +444,7 @@ if ($acts -contains 1) {
     Write-UiNote 'localizando cuentas y perfiles...'
     $found = Find-Accounts
     Show-Accounts $found
+    if ($Script:TrustBroken) { Say 'El equipo ha perdido la relacion de confianza con el dominio (no resuelve algunas cuentas de dominio). Se puede borrar igual; para arreglarla: opcion 3 (volver a unirlo) o Test-ComputerSecureChannel -Repair -Credential DOMINIO\usuario.' 'WARN' }
     $items = $found.Items
     if ($items.Count) {
         if ($Si) {
@@ -534,16 +581,23 @@ $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 # 3a) Cerrar las sesiones de los usuarios que se borran
 $loaded = @($toDelete | Where-Object Loaded)
 if ($loaded.Count) {
+    Write-UiNote 'cerrando las sesiones abiertas de esos usuarios...'
     foreach ($s in @(Get-OtherSessions)) {
         if (@($loaded | Where-Object { ($_.Label -split '\\')[-1] -ieq $s.User -or ($_.Path -and (Split-Path $_.Path -Leaf) -ieq $s.User) }).Count) {
             & logoff.exe $s.Id 2>$null; Say "Sesion de $($s.User) cerrada (id $($s.Id))" 'OK'
         }
     }
     $ls = @($loaded | ForEach-Object { $_.Sid })
-    for ($i = 0; $i -lt 15; $i++) {
+    # Tras cerrar la sesion, Windows tarda en soltar el perfil (OneDrive, indexador, antivirus): hasta 90 s. Lo que siga
+    # en uso se borra al reiniciar (3d-bis).
+    $sw0 = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw0.Elapsed.TotalSeconds -lt 90) {
         if (-not @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.Loaded -and $ls -contains $_.SID }).Count) { break }
+        if ($Script:CanAnimate) { Write-Host ("`r  esperando a que Windows suelte el perfil... {0,2} s de 90 " -f [int]$sw0.Elapsed.TotalSeconds) -NoNewline -ForegroundColor DarkGray }
         Start-Sleep -Seconds 2
     }
+    Clear-ProgressLine
+    Write-Log "Espera a que se suelten los perfiles: $([int]$sw0.Elapsed.TotalSeconds) s"
 }
 
 # 3b) Entradas .bak antes que los perfiles: con una .bak, WMI devuelve DOS perfiles para el mismo SID (el de la .bak
@@ -607,6 +661,31 @@ if ($delSids.Count) {
     }
 }
 
+# 3d-bis) Perfiles que siguen en uso: se borran solos al reiniciar, antes de que nadie inicie sesion. Tarea de arranque
+#         como SYSTEM con una copia de este script en ProgramData; al terminar bien se borran la tarea y la copia.
+$pendingTask = $false
+if ($skipped.Count) {
+    $names = @($toDelete | Where-Object { $skipped -contains $_.Sid } | ForEach-Object { $_.Label }) -join ', '
+    try {
+        $copy = Join-Path $logDir 'Formateo.ps1'
+        if ($PSCommandPath -ne $copy) { Copy-Item -LiteralPath $PSCommandPath -Destination $copy -Force -ErrorAction Stop }
+        $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Pendientes "{1}"' -f $copy, ($skipped -join ',')
+        $reg = @{
+            TaskName  = $Script:PendingTaskName
+            Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+            Trigger   = New-ScheduledTaskTrigger -AtStartup
+            Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+            Force     = $true
+        }
+        Register-ScheduledTask @reg -ErrorAction Stop | Out-Null
+        $pendingTask = [bool](Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
+        Write-Log "Tarea de arranque $($Script:PendingTaskName): powershell.exe $arg"
+    } catch { Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR' }
+    if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
+    else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
+}
+
 # 3e) Dominio y nombre: lo ultimo (como en NodeDeploy). Con los dos a la vez, en un solo paso.
 $renameOk = $true; $domainOk = $true
 if ($targetDomain -and $targetDomain -ne 'no') {
@@ -649,7 +728,7 @@ foreach ($d in $toDelete) {
     if ($d.Sid -and ($after | Where-Object SID -eq $d.Sid)) { $left += 'sigue el perfil' }
     if ($d.Sid -and (Test-Path (Join-Path $plKey $d.Sid))) { $left += 'sigue en el registro' }
     if ($d.Path -and (Test-Path -LiteralPath $d.Path)) { $left += "queda la carpeta $($d.Path)" }
-    if ($d.Local -and (Get-LocalUser -SID $d.Local.SID -ErrorAction SilentlyContinue)) { $left += 'sigue la cuenta local' }
+    if ($d.Local -and (Get-LocalUser -SID $d.Local.SID -ErrorAction Ignore)) { $left += 'sigue la cuenta local' }
     if ($left) { $vfail.Add("$($d.Label): $($left -join ', ')") }
 }
 if ($newName -and $renameOk) {
@@ -674,8 +753,11 @@ if ($acts -contains 1) {
 if ($newName) { Write-UiOk 'nombre del equipo' $(if ($renameOk) { "$newName al reiniciar" } else { "sigue $env:COMPUTERNAME" }) }
 if ($targetDomain) { Write-UiOk 'dominio' $(if (-not $domainOk) { "sigue $(if ($curDomain) { $curDomain } else { 'sin dominio' })" } elseif ($targetDomain -eq 'no') { 'sin dominio al reiniciar' } else { "$targetDomain al reiniciar" }) }
 Write-Log "Libre en C: antes $(Format-Size $freeBefore), despues $(Format-Size $freeAfter)"
-$ok = (-not $vfail.Count) -and (-not $errors.Count) -and (-not $skipped.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled)
+$restOk = (-not $vfail.Count) -and (-not $errors.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled)
+$ok = $restOk -and (-not $skipped.Count)
+$pendOnly = $restOk -and $skipped.Count -and $pendingTask
 if ($ok) { Say 'RESULTADO: OK, verificado. El usuario nuevo entra con su cuenta y Windows le crea un perfil limpio.' 'OK' }
+elseif ($pendOnly) { Say 'RESULTADO: PENDIENTE DE REINICIO. Lo que seguia en uso se borra solo al arrancar; despues el equipo queda listo.' 'OK' }
 else {
     Say 'RESULTADO: PARCIAL. Revisa los avisos; tras reiniciar se puede volver a lanzar.' 'WARN'
     # Para diagnosticar: todos los errores de PowerShell de esta ejecucion (los esperados incluidos), al informe
@@ -685,4 +767,4 @@ else {
 }
 Say "Informe: $Script:LogFile"
 Save-ReportCopy
-if ($ok) { exit 0 } else { exit 1 }
+if ($ok) { exit 0 } elseif ($pendOnly) { exit 3 } else { exit 1 }
