@@ -328,6 +328,42 @@ Write-UiRule 'formateo para otro usuario'
 # 0) Comprobaciones previas
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Say 'Hace falta ejecutarlo como administrador (Pincha_pa_formatear.bat lo pide solo).' 'ERROR'; exit 4 }
+
+# ACL de carpeta solo para administradores: SYSTEM y Administradores control total, Usuarios lectura, sin herencia
+function New-AdminOnlyAcl {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true, $false)
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($pair in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$pair[0],
+            [Security.AccessControl.FileSystemRights]$pair[1], $inh, [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow))
+    }
+    return $acl
+}
+# Carpeta de informes: un usuario normal podia crearla o escribir en ella (ProgramData); se cierra
+try { Set-Acl -LiteralPath $logDir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop }
+catch { Write-Log "No se pudo proteger ${logDir}: $($_.Exception.Message)" 'WARN' }
+# Tarea de borrado al reiniciar de versiones anteriores (o de una copia que no es la protegida): se quita antes que nada,
+# y solo despues su copia vieja en ProgramData, para que no quede una tarea de SYSTEM apuntando a un sitio que un usuario
+# pueda rellenar. Lo que tuviera pendiente lo vuelve a encontrar esta pasada.
+$oldTask = Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
+$okArg = [regex]::Escape('"' + (Join-Path $Script:TaskCopyDir 'Formateo.ps1') + '"')
+$taskIsSafe = [bool]$oldTask -and "$($oldTask.Actions[0].Arguments)" -match $okArg -and "$($oldTask.Actions[0].Execute)" -eq 'powershell.exe'
+if ($oldTask -and -not $taskIsSafe) {
+    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una version anterior; la pasada real la quita." 'WARN' }
+    else {
+        try {
+            Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
+            Write-Log "Quitada la tarea $($Script:PendingTaskName) de una version anterior: $($oldTask.Actions[0].Execute) $($oldTask.Actions[0].Arguments)" 'WARN'
+            $oldTask = $null
+        } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName) anterior: $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
+    }
+}
+$legacyCopy = Join-Path $logDir 'Formateo.ps1'
+if (-not $Simular -and (-not $oldTask -or $taskIsSafe) -and (Test-Path -LiteralPath $legacyCopy)) { Remove-Item -LiteralPath $legacyCopy -Force -ErrorAction SilentlyContinue }
+
 $me       = [Security.Principal.WindowsIdentity]::GetCurrent()
 $mySid    = $me.User.Value
 $builtin  = Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -match '^S-1-5-21-.+-500$' } | Select-Object -First 1
@@ -703,19 +739,7 @@ function New-ProtectedTaskCopy {
     foreach ($d in @($parent, $dir)) {
         if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
     }
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
-    $acl.SetAccessRuleProtection($true, $false)
-    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    foreach ($pair in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$pair[0],
-            [Security.AccessControl.FileSystemRights]$pair[1], $inh, [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow))
-    }
-    Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
-    # Copia de versiones anteriores (en ProgramData, donde un usuario podia tocarla): fuera
-    $old = Join-Path $logDir 'Formateo.ps1'
-    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    Set-Acl -LiteralPath $dir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop
     $copy = Join-Path $dir 'Formateo.ps1'
     if ($PSCommandPath -ne $copy) {
         if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop }
@@ -747,7 +771,15 @@ if ($skipped.Count) {
         Register-ScheduledTask @reg -ErrorAction Stop | Out-Null
         $pendingTask = [bool](Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
         Write-Log "Tarea de arranque $($Script:PendingTaskName): powershell.exe $arg"
-    } catch { Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR' }
+    } catch {
+        Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR'
+        # Mejor sin tarea que con una de SYSTEM cuya copia no se pudo verificar
+        if (Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue) {
+            try { Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop; Write-Log "Tarea $($Script:PendingTaskName) quitada" 'WARN' }
+            catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName): $($_.Exception.Message)" 'ERROR' }
+        }
+        $pendingTask = $false
+    }
     if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
     else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
 }

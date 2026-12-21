@@ -80,9 +80,19 @@ Chk 'pasada 2: no toca tareas del equipo (la de luis sigue)' ([bool](Get-Schedul
 $pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').ComputerName
 Chk "pasada 2: nombre pendiente LAB-NUEVO (es $pending)" ($pending -eq 'LAB-NUEVO')
 
-# 3) Repetir no rompe nada (no queda nada que borrar: exit 5 = sin cambios)
+# 3) Repetir no rompe nada (no queda nada que borrar: exit 5 = sin cambios). Antes, una tarea de una version anterior que
+#    apunta a ProgramData: aunque no haya nada pendiente, la pasada la quita (y despues su copia)
+$legacy = 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'
+New-Item -ItemType Directory -Force (Split-Path $legacy) | Out-Null
+Set-Content $legacy '# copia vieja' -Encoding ASCII
+Register-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-File `"$legacy`" -Pendientes S-1-5-21-1-2-3-1001") -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal (New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount) -Force | Out-Null
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada3_repetir.txt"
 Chk "pasada 3 (repetir): sin cambios, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
+Chk 'pasada 3: tarea de version anterior quitada' (-not (Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue))
+Chk 'pasada 3: copia vieja en ProgramData quitada' (-not (Test-Path $legacy))
+$logAcl = Get-Acl 'C:\ProgramData\NodeDeploy\formateo'
+$logW = @($logAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0', 'S-1-3-0' -and ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership') })
+Chk 'pasada 3: carpeta de informes sin herencia y sin escritura para usuarios' ($logAcl.AreAccessRulesProtected -and -not $logW.Count)
 Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
 # 4) Perfil en uso (su NTUSER.DAT cargado, como cuando Windows no lo suelta tras cerrar sesion): exit 3 y tarea de
