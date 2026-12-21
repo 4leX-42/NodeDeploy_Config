@@ -17,12 +17,12 @@ Despliegue desatendido de un portátil nuevo: 20 apps corporativas, controladore
 
 Informe: `NodeDeploy_Run\POSTVALIDATE_REPORT.md`. Si todo quedó bien, la carpeta del escritorio se borra sola.
 
-## <img src="https://api.iconify.design/lucide/refresh-ccw.svg?color=%238b949e" width="18" align="top"> Reacondicionar (portátil usado → usuario nuevo)
+## <img src="https://api.iconify.design/lucide/refresh-ccw.svg?color=%238b949e" width="18" align="top"> Formateo (portátil usado → usuario nuevo)
 
-Carpeta aparte `Reacondicionar\`: no hace falta copiar el resto de NodeDeploy (si la copias sola, lleva dentro su `Dominios.txt`). Tres acciones opcionales, sueltas o juntas; apps y ajustes del equipo se quedan.
+Formateo "a nivel usuario": no formatea el disco, borra lo de los usuarios anteriores y deja Windows y las apps, en minutos. Carpeta aparte `Formateo\`: no hace falta copiar el resto de NodeDeploy (si la copias sola, lleva dentro su `Dominios.txt`). Tres acciones opcionales, sueltas o juntas; apps y ajustes del equipo se quedan.
 
 1. Inicia sesión con el **Administrador local** (el que activa NodeDeploy).
-2. Lanza `Reacondicionar\Pincha_pa_reacondicionar.bat` y elige una o varias (`1`, `2,3`, `1-3`):
+2. Lanza `Formateo\Pincha_pa_formatear.bat` y elige una o varias (`1`, `2,3`, `1-3`):
 
 | | Acción | Cómo |
 |---|---|---|
@@ -32,7 +32,7 @@ Carpeta aparte `Reacondicionar\`: no hace falta copiar el resto de NodeDeploy (s
 
 3. Plan en pantalla. Con `1 = todo` aplica directo; si eliges a mano o cambias de dominio, escribe `SI`.
 4. Borra con una barra de progreso y el tiempo que queda, verifica releyendo el equipo y reinicia a los 15 s (`shutdown /a` lo cancela). Nombre y dominio se aplican al reiniciar; si van juntos, en un solo paso.
-5. Si todo sale bien y la carpeta `Reacondicionar` está en un escritorio de `C:` (copiada al portátil), se borra sola: el usuario nuevo no la ve. En el disco externo no se toca. Si algo falla, se queda y se abre el informe en el Bloc de notas: cualquier error, también los no previstos, queda escrito ahí.
+5. Si todo sale bien y la carpeta `Formateo` está en un escritorio de `C:` (copiada al portátil), se borra sola: el usuario nuevo no la ve. En el disco externo no se toca. Si algo falla, se queda y se abre el informe en el Bloc de notas: cualquier error, también los no previstos, queda escrito ahí.
 
 <details>
 <summary><img src="https://api.iconify.design/lucide/list.svg?color=%238b949e" width="18" align="top"> <b>Qué localiza, qué no toca y por qué no Sysprep</b></summary>
@@ -43,16 +43,16 @@ Carpeta aparte `Reacondicionar\`: no hace falta copiar el resto de NodeDeploy (s
 
 | Quiero... | Comando |
 |---|---|
-| Ver qué encuentra (cuentas, nombre, dominio), sin tocar nada | `Pincha_pa_reacondicionar.bat simular` |
-| Que no proponga un perfil | `Pincha_pa_reacondicionar.bat -Conservar juan.perez` (varios: `a,b`) |
+| Ver qué encuentra (cuentas, nombre, dominio), sin tocar nada | `Pincha_pa_formatear.bat simular` |
+| Que no proponga un perfil | `Pincha_pa_formatear.bat -Conservar juan.perez` (varios: `a,b`) |
 | Nombre o dominio sin preguntarlos | `-NuevoNombre AND-JuanPerez` / `-Dominio 2` (sede 2), `-Dominio empresa.local` o `-Dominio no` |
-| Sin reinicio al terminar | `Pincha_pa_reacondicionar.bat -SinReinicio` |
+| Sin reinicio al terminar | `Pincha_pa_formatear.bat -SinReinicio` |
 
-Informe: `C:\ProgramData\NodeDeploy\reacondicionar\` y copia en `Reacondicionar\informes\`. Si un perfil sigue en uso, sale `PARTIAL`: reinicia y vuelve a lanzarlo (es repetible).
+Informe: `C:\ProgramData\NodeDeploy\formateo\` y copia en `Formateo\informes\`. Si un perfil sigue en uso, sale `PARTIAL`: reinicia y vuelve a lanzarlo (es repetible).
 
 **Por qué no Sysprep**: Microsoft no lo soporta en un Windows ya desplegado (solo para crear imágenes), saca el equipo del dominio, falla si se quitaron apps de la Store (lo hace `Optimize.ps1`) y, si falla una vez, ese Windows ya no admite otro Sysprep.
 
-Probado en el laboratorio el borrado y el nombre: `Lab\guest\Test-Reacondicionar.ps1`. El cambio de dominio usa `Add-Computer` / `Remove-Computer` como el cierre de NodeDeploy y no tiene prueba de laboratorio (la VM no tiene dominio).
+Probado en el laboratorio el borrado y el nombre: `Lab\guest\Test-Formateo.ps1`. El cambio de dominio usa `Add-Computer` / `Remove-Computer` como el cierre de NodeDeploy y no tiene prueba de laboratorio (la VM no tiene dominio).
 </details>
 
 ## <img src="https://api.iconify.design/lucide/laptop.svg?color=%238b949e" width="18" align="top"> Equipos
@@ -138,7 +138,7 @@ Solo se abren `lusrmgr.msc` / `sysdm.cpl` si hay algo de cuentas o dominio que r
 | Sin exclusiones temporales de Defender | `Deploy.bat full -NoDefenderBoost` |
 | Cleanup procesos iManage | `Deploy.bat cleanup` |
 | Reset / desinstalar (no toca el Office de fábrica) | `NodeDeploy_Run\PRO\Uninstall.ps1 -ConfirmReset` |
-| **Portátil usado para otro usuario** (borrar cuentas, nombre, dominio; cada una opcional) | `Reacondicionar\Pincha_pa_reacondicionar.bat` (`simular` = solo mirar) |
+| **Portátil usado para otro usuario** (borrar cuentas, nombre, dominio; cada una opcional) | `Formateo\Pincha_pa_formatear.bat` (`simular` = solo mirar) |
 | **Probar sin tocar este PC** | `Lab\README.md` (VM VMware desechable) |
 </details>
 

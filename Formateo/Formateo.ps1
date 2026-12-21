@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Reacondiciona un portatil usado para otra persona. Tres acciones opcionales, sueltas o juntas:
+    Formatea un portatil usado para otra persona. Tres acciones opcionales, sueltas o juntas:
       1) borrar cuentas y perfiles de los usuarios anteriores (lista; 1 = todo, 2 = elegir);
       2) cambiar el nombre del equipo;
       3) cambiar de dominio (o unirlo, o sacarlo a grupo de trabajo), con el menu de sedes de NodeDeploy.
 
 .DESCRIPTION
-    Carpeta aparte de NodeDeploy: basta con esta carpeta (Pincha_pa_reacondicionar.bat + este .ps1, y Dominios.txt
+    Carpeta aparte de NodeDeploy: basta con esta carpeta (Pincha_pa_formatear.bat + este .ps1, y Dominios.txt
     para el menu de sedes). Lanzarlo como administrador con la sesion del Administrador local, desde el disco o desde
     su escritorio (no desde el de un usuario que se va a borrar).
 
@@ -22,7 +22,7 @@
        ya estaba en otro, uno para sacarlo del viejo. Solo con la sesion de una cuenta LOCAL (si no, al salir del
        dominio no se podria entrar). Con nombre nuevo y dominio a la vez, se hace en un solo paso (Add-Computer
        -NewName). Lo ultimo de todo, como en NodeDeploy.
-    El nombre y el dominio se aplican al reiniciar (Pincha_pa_reacondicionar.bat reinicia al terminar bien).
+    El nombre y el dominio se aplican al reiniciar (Pincha_pa_formatear.bat reinicia al terminar bien).
     No toca grupos, apps ni ajustes del equipo.
 
     Por que no Sysprep: Microsoft no lo soporta en un Windows ya desplegado, saca el equipo del dominio, falla si se
@@ -36,7 +36,7 @@
       -Dominio <d>         dominio sin el menu (empresa.local, numero de Dominios.txt o "no"); las credenciales se piden.
       -StatePath <dir>     donde dejar copia del informe (el .bat pasa la carpeta informes\ de al lado).
     Salida: 0 = hecho y verificado (el .bat reinicia), 1 = parcial, 2 = no se puede, 4 = sin administrador,
-    5 = cancelado o nada que hacer, 10 = simulacion. Informe: C:\ProgramData\NodeDeploy\reacondicionar\.
+    5 = cancelado o nada que hacer, 10 = simulacion. Informe: C:\ProgramData\NodeDeploy\formateo\.
 
     Solo ASCII: Windows PowerShell 5.1 lee los .ps1 sin BOM como ANSI (los simbolos de la consola van por codigo).
 #>
@@ -48,14 +48,14 @@ param(
     [string]$NuevoNombre,
     [string]$Dominio,
     [string]$StatePath,
-    [switch]$SinReinicio   # lo interpreta Pincha_pa_reacondicionar.bat (aqui no hace nada)
+    [switch]$SinReinicio   # lo interpreta Pincha_pa_formatear.bat (aqui no hace nada)
 )
 
 $ErrorActionPreference = 'Continue'
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$logDir = Join-Path $env:ProgramData 'NodeDeploy\reacondicionar'
+$logDir = Join-Path $env:ProgramData 'NodeDeploy\formateo'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$Script:LogFile = Join-Path $logDir "Reacondicionar_$($env:COMPUTERNAME)_$stamp.txt"
+$Script:LogFile = Join-Path $logDir "Formateo_$($env:COMPUTERNAME)_$stamp.txt"
 
 #region Consola (estilo NodeDeploy: verde sobre negro) e informe
 $Script:H = [string][char]0x2550   # doble linea
@@ -268,12 +268,12 @@ trap {
     continue
 }
 
-Write-Log "Reacondicionar.ps1 | equipo $env:COMPUTERNAME | usuario $env:USERDOMAIN\$env:USERNAME | Simular=$Simular Si=$Si Conservar=$($Conservar -join ',') NuevoNombre=$NuevoNombre Dominio=$Dominio"
-Write-UiRule 'reacondicionar para otro usuario'
+Write-Log "Formateo.ps1 | equipo $env:COMPUTERNAME | usuario $env:USERDOMAIN\$env:USERNAME | Simular=$Simular Si=$Si Conservar=$($Conservar -join ',') NuevoNombre=$NuevoNombre Dominio=$Dominio"
+Write-UiRule 'formateo para otro usuario'
 
 # 0) Comprobaciones previas
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Say 'Hace falta ejecutarlo como administrador (Pincha_pa_reacondicionar.bat lo pide solo).' 'ERROR'; exit 4 }
+if (-not $isAdmin) { Say 'Hace falta ejecutarlo como administrador (Pincha_pa_formatear.bat lo pide solo).' 'ERROR'; exit 4 }
 $me       = [Security.Principal.WindowsIdentity]::GetCurrent()
 $mySid    = $me.User.Value
 $builtin  = Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -match '^S-1-5-21-.+-500$' } | Select-Object -First 1
