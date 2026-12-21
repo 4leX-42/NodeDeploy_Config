@@ -37,7 +37,7 @@
       -StatePath <dir>     donde dejar copia del informe (el .bat pasa la carpeta informes\ de al lado).
     Salida: 0 = hecho y verificado (el .bat reinicia), 1 = parcial, 2 = no se puede, 4 = sin administrador,
     3 = pendiente de reinicio (un perfil seguia en uso: se borra solo al arrancar; el .bat reinicia),
-    5 = cancelado o nada que hacer, 10 = simulacion. Informe: C:\ProgramData\NodeDeploy\formateo\.
+    5 = cancelado o nada que hacer, 10 = simulacion. Informe: C:\Program Files\NodeDeploy\Formateo\informes\.
 
     Solo ASCII: Windows PowerShell 5.1 lee los .ps1 sin BOM como ANSI (los simbolos de la consola van por codigo).
 #>
@@ -55,8 +55,12 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-$logDir = Join-Path $env:ProgramData 'NodeDeploy\formateo'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+# Todo lo del formateo (informes y la copia que ejecuta la tarea de SYSTEM) va en Program Files: un usuario normal no puede
+# crear ni enlazar carpetas ahi. ProgramData no sirve: cualquiera puede crear la carpeta antes o convertirla en un enlace.
+$Script:TaskCopyDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo'
+$logDir = Join-Path $Script:TaskCopyDir 'informes'
+try { New-Item -ItemType Directory -Force -Path $logDir -ErrorAction Stop | Out-Null }
+catch { $logDir = $env:TEMP }   # sin admin no se puede crear; el script sale enseguida con exit 4
 $Script:LogFile = Join-Path $logDir "Formateo_$($env:COMPUTERNAME)_$stamp.txt"
 
 #region Consola (estilo NodeDeploy: verde sobre negro) e informe
@@ -271,8 +275,6 @@ $Script:DeleteWorker = {
 $Script:Unhandled = 0
 $Script:TrustBroken = $false
 $Script:PendingTaskName = 'NodeDeploy-Formateo-Pendientes'
-# Copia que ejecuta la tarea como SYSTEM: en Program Files (un usuario normal no puede crear ahi) y con ACL cerrada
-$Script:TaskCopyDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo'
 $Error.Clear()
 trap {
     $Script:Unhandled++
@@ -282,7 +284,7 @@ trap {
 }
 
 #region Modo de arranque (-Pendientes): lo lanza la tarea NodeDeploy-Formateo-Pendientes como SYSTEM, antes de que nadie
-#        inicie sesion, para los perfiles que seguian en uso. Sin preguntas; informe propio en ProgramData.
+#        inicie sesion, para los perfiles que seguian en uso. Sin preguntas; informe propio en la carpeta de informes.
 if ($Pendientes) {
     $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     Write-Log "Formateo.ps1 (arranque) | equipo $env:COMPUTERNAME | usuario $env:USERNAME | pendientes: $Pendientes"
@@ -306,7 +308,7 @@ if ($Pendientes) {
         else { $left++; Write-Log "$($name): no se pudo borrar ($($res.Status) $($still -join ', '))" 'ERROR' }
     }
     if (-not $left) {
-        Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "RESULTADO: OK. Perfiles pendientes borrados; tarea $($Script:PendingTaskName) quitada." 'OK'
         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         $copyDir = Split-Path $PSCommandPath
@@ -342,27 +344,29 @@ function New-AdminOnlyAcl {
     }
     return $acl
 }
-# Carpeta de informes: un usuario normal podia crearla o escribir en ella (ProgramData); se cierra
-try { Set-Acl -LiteralPath $logDir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop }
-catch { Write-Log "No se pudo proteger ${logDir}: $($_.Exception.Message)" 'WARN' }
-# Tarea de borrado al reiniciar de versiones anteriores (o de una copia que no es la protegida): se quita antes que nada,
-# y solo despues su copia vieja en ProgramData, para que no quede una tarea de SYSTEM apuntando a un sitio que un usuario
-# pueda rellenar. Lo que tuviera pendiente lo vuelve a encontrar esta pasada.
-$oldTask = Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
-$okArg = [regex]::Escape('"' + (Join-Path $Script:TaskCopyDir 'Formateo.ps1') + '"')
-$taskIsSafe = [bool]$oldTask -and "$($oldTask.Actions[0].Arguments)" -match $okArg -and "$($oldTask.Actions[0].Execute)" -eq 'powershell.exe'
-if ($oldTask -and -not $taskIsSafe) {
-    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una version anterior; la pasada real la quita." 'WARN' }
+# Tarea de borrado al reiniciar que hubiera de antes (de esta version o de una anterior, que usaba una copia en ProgramData):
+# en cada pasada real se quita siempre, sin intentar validarla; si esta pasada sigue teniendo perfiles en uso, la vuelve a
+# crear al final con la copia protegida. Lo que tuviera pendiente lo vuelve a encontrar esta pasada.
+$oldTask = Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
+$oldTaskGone = -not $oldTask
+if ($oldTask) {
+    if ($Simular) { Say "Hay una tarea $($Script:PendingTaskName) de una pasada anterior; la pasada real la quita (y la rehace si hace falta)." 'WARN' }
     else {
         try {
-            Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
-            Write-Log "Quitada la tarea $($Script:PendingTaskName) de una version anterior: $($oldTask.Actions[0].Execute) $($oldTask.Actions[0].Arguments)" 'WARN'
-            $oldTask = $null
+            Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop
+            Write-Log "Quitada la tarea $($Script:PendingTaskName) anterior: $($oldTask.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" })" 'WARN'
+            $oldTaskGone = $true
         } catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName) anterior: $($_.Exception.Message)" 'ERROR'; $Script:Unhandled++ }
     }
 }
-$legacyCopy = Join-Path $logDir 'Formateo.ps1'
-if (-not $Simular -and (-not $oldTask -or $taskIsSafe) -and (Test-Path -LiteralPath $legacyCopy)) { Remove-Item -LiteralPath $legacyCopy -Force -ErrorAction SilentlyContinue }
+# Copia vieja en ProgramData (versiones anteriores): solo con la tarea ya quitada y sin seguir enlaces
+$legacyDirs = @((Join-Path $env:ProgramData 'NodeDeploy'), (Join-Path $env:ProgramData 'NodeDeploy\formateo'))
+$legacyCopy = Join-Path $legacyDirs[1] 'Formateo.ps1'
+$legacyLinked = @($legacyDirs | Where-Object { (Test-Path -LiteralPath $_) -and ((Get-Item -LiteralPath $_ -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count
+if (-not $Simular -and $oldTaskGone -and -not $legacyLinked -and (Test-Path -LiteralPath $legacyCopy)) {
+    Remove-Item -LiteralPath $legacyCopy -Force -ErrorAction SilentlyContinue
+    Write-Log "Quitada la copia vieja $legacyCopy"
+}
 
 $me       = [Security.Principal.WindowsIdentity]::GetCurrent()
 $mySid    = $me.User.Value
@@ -738,6 +742,8 @@ function New-ProtectedTaskCopy {
     $parent = Split-Path $dir
     foreach ($d in @($parent, $dir)) {
         if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
+        # Nunca cambiar la ACL siguiendo un enlace
+        if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$d es un enlace (reparse point)" }
     }
     Set-Acl -LiteralPath $dir -AclObject (New-AdminOnlyAcl) -ErrorAction Stop
     $copy = Join-Path $dir 'Formateo.ps1'
@@ -762,6 +768,7 @@ if ($skipped.Count) {
         $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Pendientes "{1}"' -f $copy, ($skipped -join ',')
         $reg = @{
             TaskName  = $Script:PendingTaskName
+            TaskPath  = '\'
             Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
             Trigger   = New-ScheduledTaskTrigger -AtStartup
             Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -769,13 +776,13 @@ if ($skipped.Count) {
             Force     = $true
         }
         Register-ScheduledTask @reg -ErrorAction Stop | Out-Null
-        $pendingTask = [bool](Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
+        $pendingTask = [bool](Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue)
         Write-Log "Tarea de arranque $($Script:PendingTaskName): powershell.exe $arg"
     } catch {
         Write-Log "No se pudo programar el borrado al reiniciar: $($_.Exception.Message)" 'ERROR'
         # Mejor sin tarea que con una de SYSTEM cuya copia no se pudo verificar
-        if (Get-ScheduledTask -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue) {
-            try { Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop; Write-Log "Tarea $($Script:PendingTaskName) quitada" 'WARN' }
+        if (Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue) {
+            try { Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction Stop; Write-Log "Tarea $($Script:PendingTaskName) quitada" 'WARN' }
             catch { Write-Log "No se pudo quitar la tarea $($Script:PendingTaskName): $($_.Exception.Message)" 'ERROR' }
         }
         $pendingTask = $false
