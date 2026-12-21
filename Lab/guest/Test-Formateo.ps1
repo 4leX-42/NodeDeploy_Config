@@ -81,7 +81,7 @@ $pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerNam
 Chk "pasada 2: nombre pendiente LAB-NUEVO (es $pending)" ($pending -eq 'LAB-NUEVO')
 
 # 3) Repetir no rompe nada (no queda nada que borrar: exit 5 = sin cambios). Antes, una tarea de una version anterior que
-#    apunta a ProgramData: aunque no haya nada pendiente, la pasada la quita siempre (y despues su copia)
+#    apunta a ProgramData con un SID sin perfil: la pasada la quita y no la rehace (la copia vieja se deja: es inerte)
 $legacy = 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'
 New-Item -ItemType Directory -Force (Split-Path $legacy) | Out-Null
 Set-Content $legacy '# copia vieja' -Encoding ASCII
@@ -89,21 +89,28 @@ Register-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -Action (New-S
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada3_repetir.txt"
 Chk "pasada 3 (repetir): sin cambios, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
 Chk 'pasada 3: tarea de version anterior quitada' (-not (Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue))
-Chk 'pasada 3: copia vieja en ProgramData quitada' (-not (Test-Path $legacy))
 $logDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\informes'
 $logAcl = Get-Acl $logDir
 $logW = @($logAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership') })
 Chk 'pasada 3: informes en Program Files, sin escritura para usuarios' ((Test-Path "$logDir\Formateo_*.txt") -and -not $logW.Count)
 Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
+# 3b) Pendiente heredado: tarea vieja (ProgramData) con el SID de un perfil que sigue existiendo y una pasada que se corta
+#     antes de borrar nada (sin consola y sin -Si): lo pendiente no se pierde, la tarea pasa a la copia protegida
+$her = New-TestUser 'herencia.prueba'
+Register-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -File `"$legacy`" -Pendientes `"$($her.Sid)`"") -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal (New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount) -Force | Out-Null
+'' | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 *> "$out\pasada3b_heredado.txt"
+Chk "pasada 3b: cortada sin consola, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
+$st3 = Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue
+$copyPs1 = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\Formateo.ps1'
+Chk 'pasada 3b: la tarea sigue, con el SID heredado y la copia protegida' ([bool]$st3 -and ("$($st3.Actions[0].Arguments)" -match [regex]::Escape($her.Sid)) -and ("$($st3.Actions[0].Arguments)" -match [regex]::Escape($copyPs1)) -and ("$($st3.Actions[0].Arguments)" -notmatch 'ProgramData'))
+Chk 'pasada 3b: el perfil heredado sigue (no se ha borrado nada)' (Test-Path $her.Path)
+
 # 4) Perfil en uso (su NTUSER.DAT cargado, como cuando Windows no lo suelta tras cerrar sesion): exit 3 y tarea de
 #    arranque; al lanzar la tarea (como al arrancar) borra el perfil y se quita sola
 $task = 'NodeDeploy-Formateo-Pendientes'
 $pend = New-TestUser 'pend.prueba'
 & reg.exe load "HKU\$($pend.Sid)" "$($pend.Path)\NTUSER.DAT" 2>&1 | Out-Null
-# Copia de una version anterior en ProgramData (sitio que un usuario podia tocar): la version nueva la quita
-New-Item -ItemType Directory -Force 'C:\ProgramData\NodeDeploy\formateo' | Out-Null
-Set-Content 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1' '# copia vieja' -Encoding ASCII
 $isLoaded = [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'").Loaded
 Chk "pasada 4: montaje perfil en uso (Loaded=$isLoaded)" $isLoaded
 $t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada4_en_uso.txt" }
@@ -120,7 +127,7 @@ $acl = Get-Acl -LiteralPath $copyDir
 $wr = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
 $usersWrite = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and ($_.FileSystemRights -band $wr) })
 Chk 'pasada 4: carpeta de la copia sin herencia, de Administradores y sin escritura para usuarios' ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and -not $usersWrite.Count)
-Chk 'pasada 4: copia vieja en ProgramData quitada' (-not (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'))
+Chk 'pasada 4: el heredado (sin cargar) se borra en la pasada y sale de la tarea' ((-not (Test-Path $her.Path)) -and (-not (Get-LocalUser -Name 'herencia.prueba' -ErrorAction SilentlyContinue)) -and ("$($st.Actions[0].Arguments)" -notmatch [regex]::Escape($her.Sid)))
 Chk 'pasada 4: cuenta del perfil en uso desactivada' (-not (Get-LocalUser -Name 'pend.prueba').Enabled)
 Chk 'pasada 4: el perfil en uso sigue (no se fuerza)' (Test-Path $pend.Path)
 [gc]::Collect(); & reg.exe unload "HKU\$($pend.Sid)" 2>&1 | Out-Null
