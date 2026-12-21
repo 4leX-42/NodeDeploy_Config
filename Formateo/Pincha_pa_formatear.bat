@@ -89,12 +89,12 @@ if "!RC!"=="0" (
 ) else (
     echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
 )
-echo   Informe: %ProgramData%\NodeDeploy\formateo\
+echo   Informe: %ProgramFiles%\NodeDeploy\Formateo\informes\
 if "!RC!"=="0" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 if "!RC!"=="3" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 echo ============================================================
 
-REM ---- Si algo fallo: abre el informe en el Bloc de notas (queda en ProgramData y en informes\) ----
+REM ---- Si algo fallo: abre el informe en el Bloc de notas (queda en Program Files y en informes\) ----
 if "!RC!"=="1" call :OPEN_LOG
 if not "!RC!"=="0" if not "!RC!"=="1" if not "!RC!"=="3" if not "!RC!"=="5" if not "!RC!"=="10" if not "!RC!"=="4" call :OPEN_LOG
 
@@ -125,7 +125,7 @@ call :SELF_CLEAN
 exit /b 0
 
 REM ---- Todo bien: si esta carpeta esta en un escritorio de C:, se borra (el usuario nuevo no la ve). ----
-REM      En el disco externo no se toca. El informe queda en %ProgramData%\NodeDeploy\formateo\.
+REM      En el disco externo no se toca. El informe queda en %ProgramFiles%\NodeDeploy\Formateo\informes\.
 :SELF_CLEAN
 REM Solo una SUBcarpeta de un escritorio (...\Desktop\Algo); nunca el propio escritorio
 set "NODESK=!SCRIPT_DIR:\Desktop\=!"
@@ -138,7 +138,7 @@ start "" /min cmd /c "timeout /t 3 /nobreak >nul & rd /s /q "!SCRIPT_DIR!""
 exit /b 0
 
 :OPEN_LOG
-set "LOGDIR=%ProgramData%\NodeDeploy\formateo"
+set "LOGDIR=%ProgramFiles%\NodeDeploy\Formateo\informes"
 for /f "delims=" %%F in ('dir /b /o-d "!LOGDIR!\Formateo_*.txt" 2^>nul') do (
     echo   Abriendo el informe: !LOGDIR!\%%F
     start "" notepad.exe "!LOGDIR!\%%F"
