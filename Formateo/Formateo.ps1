@@ -271,6 +271,8 @@ $Script:DeleteWorker = {
 $Script:Unhandled = 0
 $Script:TrustBroken = $false
 $Script:PendingTaskName = 'NodeDeploy-Formateo-Pendientes'
+# Copia que ejecuta la tarea como SYSTEM: en Program Files (un usuario normal no puede crear ahi) y con ACL cerrada
+$Script:TaskCopyDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo'
 $Error.Clear()
 trap {
     $Script:Unhandled++
@@ -290,22 +292,29 @@ if ($Pendientes) {
         $path = if ($prof) { $prof.LocalPath } else { (Get-ItemProperty (Join-Path $plKey $sid) -ErrorAction SilentlyContinue).ProfileImagePath }
         $acct = Get-AccountName $sid
         $name = if ($acct) { $acct } else { $sid }
-        if (-not $path) { Write-Log "$($name): ya no tiene perfil" 'OK'; continue }
+        $localSid = if (Get-LocalUser -SID $sid -ErrorAction Ignore) { $sid } else { '' }
         $bak = Join-Path $plKey "$sid.bak"
         if (Test-Path $bak) { Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }
-        $localSid = if (Get-LocalUser -SID $sid -ErrorAction Ignore) { $sid } else { '' }
-        $res = & $Script:DeleteWorker 'perfil' $sid $path $localSid $plKey
+        # Sin perfil el worker solo borra la cuenta local (si la hay); con perfil, las dos cosas
+        $res = & $Script:DeleteWorker 'perfil' $sid "$path" $localSid $plKey
         foreach ($note in $res.Notes) { Write-Log "$($name): $note" 'WARN' }
         $still = @()
         if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue) { $still += 'sigue el perfil' }
-        if (Test-Path -LiteralPath $path) { $still += "queda la carpeta $path" }
-        if ($res.Status -eq 'ok' -and -not $still.Count) { Write-Log "$($name): perfil borrado ($path)" 'OK' }
+        if ($path -and (Test-Path -LiteralPath $path)) { $still += "queda la carpeta $path" }
+        if (Get-LocalUser -SID $sid -ErrorAction Ignore) { $still += 'sigue la cuenta local' }
+        if ($res.Status -eq 'ok' -and -not $still.Count) { Write-Log "$($name): borrado$(if ($path) { " ($path)" } else { ' (ya no tenia perfil)' })" 'OK' }
         else { $left++; Write-Log "$($name): no se pudo borrar ($($res.Status) $($still -join ', '))" 'ERROR' }
     }
     if (-not $left) {
         Unregister-ScheduledTask -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "RESULTADO: OK. Perfiles pendientes borrados; tarea $($Script:PendingTaskName) quitada." 'OK'
         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+        $copyDir = Split-Path $PSCommandPath
+        if ($copyDir -eq $Script:TaskCopyDir) {
+            foreach ($d in @($copyDir, (Split-Path $copyDir))) {   # la carpeta y NodeDeploy, solo si quedan vacias
+                if (-not (Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue }
+            }
+        }
         exit 0
     }
     Write-Log "RESULTADO: PARCIAL ($left sin borrar). La tarea se queda y lo reintenta en el proximo arranque." 'WARN'
@@ -640,7 +649,15 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
     $doneW += $weights[$n]
     Clear-ProgressLine
     switch ($res.Status) {
-        'loaded' { $skipped.Add($d.Sid); Say "$($d.Label): el perfil sigue en uso; no se borra (ni su cuenta). Reinicia y vuelve a lanzarlo." 'WARN' }
+        'loaded' {
+            $skipped.Add($d.Sid)
+            # La cuenta local no se borra hasta que se borre el perfil, pero se desactiva ya: nadie entra con ella mientras
+            if ($localSid) {
+                try { Disable-LocalUser -SID $localSid -ErrorAction Stop; Write-Log "$($d.Label): cuenta local desactivada hasta el borrado" }
+                catch { Write-Log "$($d.Label): no se pudo desactivar la cuenta local: $($_.Exception.Message)" 'ERROR'; $errors.Add($d.Label) }
+            }
+            Say "$($d.Label): el perfil sigue en uso; no se borra todavia$(if ($localSid) { ' (cuenta desactivada)' })." 'WARN'
+        }
         'error'  { $errors.Add($d.Label); Say "$($d.Label): no se pudo borrar entero ($($res.Notes -join '; '))" 'ERROR' }
         default  { Say "$($d.Label): borrado ($($d.Kind)$(if ($d.Bytes -gt 0) { ', ' + (Format-Size $d.Bytes) }))" 'OK' }
     }
@@ -661,14 +678,63 @@ if ($delSids.Count) {
     }
 }
 
+# Copia protegida del script para la tarea de SYSTEM. Carpeta en Program Files con ACL propia (SYSTEM y Administradores
+# control total, Usuarios solo lectura, sin herencia); el fichero se crea de cero para que herede esa ACL. Antes de
+# registrar la tarea se comprueba que nadie mas pueda escribir en la carpeta, en su padre ni en la copia.
+function Test-AdminOnlyWrite([string]$P) {
+    $okSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')  # SYSTEM, Administradores, TrustedInstaller
+    $item = Get-Item -LiteralPath $P -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$P es un enlace (reparse point)" }
+    $acl = Get-Acl -LiteralPath $P -ErrorAction Stop
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($okSids -notcontains $owner) { return "$P tiene como propietario $owner" }
+    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership'
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or ($rule.FileSystemRights -band $write) -eq 0) { continue }
+        # CREATOR OWNER solo heredable: afecta a lo que cree cada uno, y aqui solo pueden crear los administradores
+        if ($rule.IdentityReference.Value -eq 'S-1-3-0' -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ($okSids -notcontains $rule.IdentityReference.Value) { return "$P deja escribir a $($rule.IdentityReference.Value)" }
+    }
+    return ''
+}
+function New-ProtectedTaskCopy {
+    $dir = $Script:TaskCopyDir
+    $parent = Split-Path $dir
+    foreach ($d in @($parent, $dir)) {
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -ErrorAction Stop | Out-Null }
+    }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true, $false)
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($pair in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$pair[0],
+            [Security.AccessControl.FileSystemRights]$pair[1], $inh, [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow))
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
+    # Copia de versiones anteriores (en ProgramData, donde un usuario podia tocarla): fuera
+    $old = Join-Path $logDir 'Formateo.ps1'
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    $copy = Join-Path $dir 'Formateo.ps1'
+    if ($PSCommandPath -ne $copy) {
+        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction Stop }
+        Copy-Item -LiteralPath $PSCommandPath -Destination $copy -ErrorAction Stop
+    }
+    foreach ($p in @($parent, $dir, $copy)) {
+        $why = Test-AdminOnlyWrite $p
+        if ($why) { throw "copia no protegida: $why" }
+    }
+    return $copy
+}
+
 # 3d-bis) Perfiles que siguen en uso: se borran solos al reiniciar, antes de que nadie inicie sesion. Tarea de arranque
-#         como SYSTEM con una copia de este script en ProgramData; al terminar bien se borran la tarea y la copia.
+#         como SYSTEM con una copia protegida de este script; al terminar bien se borran la tarea y la copia.
 $pendingTask = $false
 if ($skipped.Count) {
     $names = @($toDelete | Where-Object { $skipped -contains $_.Sid } | ForEach-Object { $_.Label }) -join ', '
     try {
-        $copy = Join-Path $logDir 'Formateo.ps1'
-        if ($PSCommandPath -ne $copy) { Copy-Item -LiteralPath $PSCommandPath -Destination $copy -Force -ErrorAction Stop }
+        $copy = New-ProtectedTaskCopy
         $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Pendientes "{1}"' -f $copy, ($skipped -join ',')
         $reg = @{
             TaskName  = $Script:PendingTaskName

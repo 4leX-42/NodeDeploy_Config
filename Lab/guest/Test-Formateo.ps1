@@ -90,6 +90,9 @@ Chk 'pasada 3: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction Si
 $task = 'NodeDeploy-Formateo-Pendientes'
 $pend = New-TestUser 'pend.prueba'
 & reg.exe load "HKU\$($pend.Sid)" "$($pend.Path)\NTUSER.DAT" 2>&1 | Out-Null
+# Copia de una version anterior en ProgramData (sitio que un usuario podia tocar): la version nueva la quita
+New-Item -ItemType Directory -Force 'C:\ProgramData\NodeDeploy\formateo' | Out-Null
+Set-Content 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1' '# copia vieja' -Encoding ASCII
 $isLoaded = [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'").Loaded
 Chk "pasada 4: montaje perfil en uso (Loaded=$isLoaded)" $isLoaded
 $t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada4_en_uso.txt" }
@@ -98,14 +101,23 @@ Add-Content "$out\test.txt" ("       pasada 4 tardo {0:N1} s" -f $t.TotalSeconds
 Chk "pasada 4: exit 3 pendiente de reinicio (fue $rc4)" ($rc4 -eq 3)
 $st = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
 Chk 'pasada 4: tarea de arranque como SYSTEM con el SID' ([bool]$st -and ("$($st.Actions[0].Arguments)" -match [regex]::Escape($pend.Sid)) -and ("$($st.Principal.UserId)" -match 'SYSTEM') -and (@($st.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -eq 1))
-Chk 'pasada 4: copia del script en ProgramData' (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1')
+$copyDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo'
+$copyPs1 = Join-Path $copyDir 'Formateo.ps1'
+Chk 'pasada 4: copia del script en Program Files' (Test-Path $copyPs1)
+Chk 'pasada 4: la tarea ejecuta la copia de Program Files' ("$($st.Actions[0].Arguments)" -match [regex]::Escape($copyPs1))
+$acl = Get-Acl -LiteralPath $copyDir
+$wr = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership'
+$usersWrite = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and ($_.FileSystemRights -band $wr) })
+Chk 'pasada 4: carpeta de la copia sin herencia, de Administradores y sin escritura para usuarios' ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and -not $usersWrite.Count)
+Chk 'pasada 4: copia vieja en ProgramData quitada' (-not (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'))
+Chk 'pasada 4: cuenta del perfil en uso desactivada' (-not (Get-LocalUser -Name 'pend.prueba').Enabled)
 Chk 'pasada 4: el perfil en uso sigue (no se fuerza)' (Test-Path $pend.Path)
 [gc]::Collect(); & reg.exe unload "HKU\$($pend.Sid)" 2>&1 | Out-Null
 Start-ScheduledTask -TaskName $task
 for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
 Chk 'pasada 4: la tarea se quita sola al terminar' (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue))
 Chk 'pasada 4: perfil, carpeta y cuenta de pend.prueba borrados' ((-not (Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'")) -and (-not (Test-Path $pend.Path)) -and (-not (Get-LocalUser -Name 'pend.prueba' -ErrorAction SilentlyContinue)))
-Chk 'pasada 4: la copia del script se borra' (-not (Test-Path 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'))
+Chk 'pasada 4: la copia del script y su carpeta se borran' (-not (Test-Path $copyDir))
 Chk 'pasada 4: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
 Copy-Item 'C:\ProgramData\NodeDeploy\formateo\*.txt' $out -ErrorAction SilentlyContinue
