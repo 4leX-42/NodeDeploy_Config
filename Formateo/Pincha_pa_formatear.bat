@@ -76,6 +76,8 @@ echo.
 echo ============================================================
 if "!RC!"=="0" (
     echo   RESULT: SUCCESS   exit=0
+) else if "!RC!"=="3" (
+    echo   RESULT: PENDIENTE DE REINICIO   exit=3   Lo que seguia en uso se borra solo al arrancar.
 ) else if "!RC!"=="10" (
     echo   RESULT: SIMULACION   exit=10   ^(no se ha cambiado nada^)
 ) else if "!RC!"=="5" (
@@ -89,14 +91,15 @@ if "!RC!"=="0" (
 )
 echo   Informe: %ProgramData%\NodeDeploy\formateo\
 if "!RC!"=="0" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
+if "!RC!"=="3" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 echo ============================================================
 
 REM ---- Si algo fallo: abre el informe en el Bloc de notas (queda en ProgramData y en informes\) ----
 if "!RC!"=="1" call :OPEN_LOG
-if not "!RC!"=="0" if not "!RC!"=="1" if not "!RC!"=="5" if not "!RC!"=="10" if not "!RC!"=="4" call :OPEN_LOG
+if not "!RC!"=="0" if not "!RC!"=="1" if not "!RC!"=="3" if not "!RC!"=="5" if not "!RC!"=="10" if not "!RC!"=="4" call :OPEN_LOG
 
-REM ---- Reinicio: solo si quedo todo bien (descarga perfiles de memoria y aplica nombre y dominio) ----
-if not "!RC!"=="0" goto :END
+REM ---- Reinicio: si quedo todo bien (0) o solo falta lo que se borra al arrancar (3) ----
+if not "!RC!"=="0" if not "!RC!"=="3" goto :END
 if "!NOREBOOT!"=="1" goto :OK_END
 echo.
 echo [STEP] Reinicio en 15 s. Para cancelarlo: shutdown /a
