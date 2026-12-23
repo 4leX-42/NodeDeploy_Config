@@ -65,6 +65,8 @@ if not exist "%PS1%" (
     goto :END
 )
 
+echo.
+echo   formateo   cargando...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -StatePath "%STATE_DIR%" %SIM% %EXTRA%
 set "RC=!ERRORLEVEL!"
 
