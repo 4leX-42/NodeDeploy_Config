@@ -4,8 +4,8 @@ REM ============================================================
 REM  NodeDeploy - Formateo (portatil usado -> usuario nuevo)
 REM  Carpeta aparte: basta con esta carpeta (no hace falta el resto de NodeDeploy).
 REM  Acciones opcionales (una o varias): 1 borrar cuentas y perfiles de usuarios anteriores
-REM  (1 = todo, 2 = elegir), 2 cambiar el nombre del equipo, 3 cambiar de dominio (menu de
-REM  sedes de Dominios.txt, como NodeDeploy). Detalle: Formateo.ps1.
+REM  (1 = todo, 2 = elegir) y su rastro en el equipo (cache, certificados, credenciales), 2 cambiar el nombre del equipo, 3 cambiar de dominio (menu de
+REM  sedes de Dominios.txt como NodeDeploy). La 1 deja un acta. Detalle: Formateo.ps1.
 REM  Uso:
 REM     Pincha_pa_formatear.bat                    -> menu, aplicar, verificar y reiniciar
 REM     Pincha_pa_formatear.bat simular            -> solo ensena lo que encuentra
@@ -13,6 +13,8 @@ REM  Parametros extra (se pasan tal cual a Formateo.ps1), p.ej.:
 REM     Pincha_pa_formatear.bat -Conservar juan.perez   (no proponer ese perfil; varios: a,b)
 REM     Pincha_pa_formatear.bat -NuevoNombre AND-JuanPerez
 REM     Pincha_pa_formatear.bat -Dominio 2              (sede 2 de Dominios.txt; o empresa.local / no)
+REM     Pincha_pa_formatear.bat -Tecnico ana.garcia -Ticket 12345   (datos para el acta)
+REM     Pincha_pa_formatear.bat -ConservarWifi Oficina  (las de Andersen ya se quedan)
 REM     Pincha_pa_formatear.bat -SinReinicio            (no reiniciar al terminar)
 REM  Con la sesion del Administrador local, desde el disco o su escritorio (no el de un usuario a borrar).
 REM ============================================================
@@ -89,7 +91,7 @@ if "!RC!"=="0" (
 ) else (
     echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
 )
-echo   Informe: %ProgramFiles%\NodeDeploy\Formateo\informes\
+echo   Informe y acta: %ProgramFiles%\NodeDeploy\Formateo\informes\   ^(guarda el acta fuera del equipo^)
 if "!RC!"=="0" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 if "!RC!"=="3" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
 echo ============================================================
