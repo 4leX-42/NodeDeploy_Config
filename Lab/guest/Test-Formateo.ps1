@@ -208,6 +208,8 @@ for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task -ErrorAction Sile
 Chk 'pasada 4: la tarea se quita sola al terminar' (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue))
 Chk 'pasada 4: perfil, carpeta y cuenta de pend.prueba borrados' ((-not (Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'")) -and (-not (Test-Path $pend.Path)) -and (-not (Get-LocalUser -Name 'pend.prueba' -ErrorAction SilentlyContinue)))
 Chk 'pasada 4: la copia del script se borra' (-not (Test-Path $copyPs1))
+$deskLogs = { @(Get-ChildItem ([Environment]::GetFolderPath('DesktopDirectory')) -Filter 'Formateo_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) }
+Chk 'pasada 4: el log del escritorio pasa a completado al reiniciar' (@(& $deskLogs | Where-Object { $_ -match 'Resultado   OK, completado al reiniciar' -and $_ -match '\[OK\]  \S*pend\.prueba' }).Count -eq 1)
 Chk 'pasada 4: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
 
 # 5) Sin conservar a nadie: cae lo compartido; lo del equipo se queda
@@ -233,6 +235,8 @@ Chk "pasada 5: servicios como estaban ($svcBefore | $svcAfter)" ($svcBefore -eq 
 Chk 'pasada 5: apps y registro de seguridad intactos' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*').Count -eq $appsBefore -and (Get-WinEvent -ListLog Security).RecordCount -ge $evBefore)
 $a5 = "$(Get-Content (Get-ChildItem "$out\state5" -Filter 'Acta_*.txt' | Select-Object -Last 1).FullName -Raw)"
 Chk 'pasada 5: credenciales en cache: solo contaba 1 ocupada (la plantada)' ($a5 -match 'dominio en cache \| entradas: 1\r?\n')
+$dl = "$(& $deskLogs | Select-Object -Last 1)"
+Chk 'pasada 5: log del escritorio OK, con duracion, usuarios, certificado y rutas' ($dl -match 'Resultado   OK' -and $dl -match 'Duracion    \d' -and $dl -match 'USUARIOS    (\d+) de \1' -and $dl.Contains($cPers) -and $dl.Contains('C:\Users\Public\Documents\lab_publico.txt') -and $dl -notmatch '\[X\]')
 Chk 'pasada 5: acta COMPLETO' ($a5 -match 'Resultado\s+COMPLETO')
 $rd = @((Get-Acl $logDir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' })
 Chk 'pasada 5: los usuarios no pueden leer informes ni actas' (-not $rd.Count)

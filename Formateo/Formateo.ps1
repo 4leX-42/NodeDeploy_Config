@@ -281,11 +281,12 @@ $Script:DeleteWorker = {
 
 # Cualquier error no previsto queda en el informe y en pantalla, y el resultado deja de ser OK
 $Script:Unhandled = 0
+$Script:UnhandledText = @()
 $Script:TrustBroken = $false
 $Script:PendingTaskName = 'NodeDeploy-Formateo-Pendientes'
 $Error.Clear()
 trap {
-    $Script:Unhandled++
+    $Script:Unhandled++; $Script:UnhandledText += "$($_.Exception.Message)"
     Write-Log ('ERROR NO PREVISTO: {0} | {1}' -f $_.Exception.Message, ($_.InvocationInfo.PositionMessage -replace '\s+', ' ')) 'ERROR'
     Write-Host "  x Error no previsto: $($_.Exception.Message) (detalle en el informe)" -ForegroundColor Red
     continue
@@ -362,31 +363,34 @@ function Get-ExtraFolders {
 }
 function Clear-FolderContent([string]$Path, [scriptblock]$Keep = { $false }) {
     # Vacia una carpeta sin seguir enlaces. Devuelve cuantos elementos ha borrado y cuantos quedan (en uso)
-    $r = [pscustomobject]@{ Done = 0; Left = 0 }
+    $r = [pscustomobject]@{ Done = 0; Left = 0; Gone = @() }
     if (-not (Test-Path -LiteralPath $Path) -or ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $r }
     foreach ($i in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
         if (& $Keep $i) { continue }
         if ($i.PSIsContainer) { $gone = Remove-FolderSafe $i.FullName }
         else { Remove-Item -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue; $gone = -not (Test-Path -LiteralPath $i.FullName) }
-        if ($gone) { $r.Done++ } else { $r.Left++ }
+        if ($gone) { $r.Done++; $r.Gone += $i.FullName } else { $r.Left++ }
     }
     return $r
 }
 function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), [string[]]$PendingSids = @(), [string[]]$KeepWifi = @(), [string]$ScriptDir = '', [string]$StepFile = '') {
     # Estados: BORRADO, LIMPIO (no habia nada), AL REINICIAR, SE QUEDA, OMITIDO (se conserva a alguien), REVISAR, FALLO
     $rows = New-Object System.Collections.Generic.List[object]
-    function Add-Row([string]$Area, [string]$Status, [string]$Detail) {
-        $rows.Add([pscustomobject]@{ Area = $Area; Status = $Status; Detail = $Detail })
+    function Add-Row([string]$Area, [string]$Status, [string]$Detail, [string[]]$Items = @()) {
+        # Items: rutas, claves o tareas concretas; Secs lo rellena Invoke-Step
+        $rows.Add([pscustomobject]@{ Area = $Area; Status = $Status; Detail = $Detail; Items = @($Items | Where-Object { $_ }); Secs = 0.0 })
         Write-Log "Rastro | $Area | $Status | $Detail" $(if ($Status -eq 'FALLO') { 'ERROR' } elseif ($Status -eq 'REVISAR') { 'WARN' } else { 'INFO' })
     }
     function Invoke-Step([string]$Area, [scriptblock]$Do, [switch]$Shared) {
         if ($StepFile) { try { Set-Content -LiteralPath $StepFile -Value $Area -Encoding ASCII -ErrorAction Stop } catch {} }
         if ($Shared -and $kept.Count) { Add-Row $Area 'OMITIDO' "compartido con un perfil que se conserva: $($kept -join ', ')"; return }
+        $row0 = $rows.Count; $stepSw = [Diagnostics.Stopwatch]::StartNew()
         try { & $Do } catch { Add-Row $Area 'FALLO' $_.Exception.Message }
+        if ($rows.Count -gt $row0) { $rows[$row0].Secs = [Math]::Round($stepSw.Elapsed.TotalSeconds, 1) }
     }
-    function Add-Count([string]$Area, [int]$Done, [int]$Left, [string]$What) {
-        if ($Left) { Add-Row $Area 'FALLO' "$What`: $Done borrados, $Left sin borrar" }
-        elseif ($Done) { Add-Row $Area 'BORRADO' "$What`: $Done" }
+    function Add-Count([string]$Area, [int]$Done, [int]$Left, [string]$What, [string[]]$Items = @()) {
+        if ($Left) { Add-Row $Area 'FALLO' "$What`: $Done borrados, $Left sin borrar" $Items }
+        elseif ($Done) { Add-Row $Area 'BORRADO' "$What`: $Done" $Items }
         else { Add-Row $Area 'LIMPIO' "$What`: no habia nada" }
     }
     $locals = @(Get-LocalUser -ErrorAction Stop)
@@ -423,37 +427,37 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
                 if ([BitConverter]::ToString([byte[]]$k.GetValue($v)) -ne $want) { $left++ }
             }
         } finally { $k.Close() }
-        Add-Count 'Credenciales de dominio en cache' ($n - $left) $left 'entradas'
+        Add-Count 'Credenciales de dominio en cache' ($n - $left) $left 'entradas' 'HKLM\SECURITY\Cache'
     }
     Invoke-Step 'Credenciales de Entra en cache' -Shared {
-        $done = 0; $left = 0
-        foreach ($s in 'AzureAD', 'MicrosoftAccount') { $r = Clear-FolderContent "$env:windir\System32\config\systemprofile\AppData\Local\Microsoft\Windows\CloudAPCache\$s"; $done += $r.Done; $left += $r.Left }
-        Add-Count 'Credenciales de Entra en cache' $done $left 'cuentas'
+        $done = 0; $left = 0; $gonePaths = @()
+        foreach ($s in 'AzureAD', 'MicrosoftAccount') { $r = Clear-FolderContent "$env:windir\System32\config\systemprofile\AppData\Local\Microsoft\Windows\CloudAPCache\$s"; $done += $r.Done; $left += $r.Left; $gonePaths += $r.Gone }
+        Add-Count 'Credenciales de Entra en cache' $done $left 'cuentas' $gonePaths
     }
     Invoke-Step 'Windows Hello (PIN y claves)' {
         $ngc = "$env:windir\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc"
-        $done = 0; $left = 0
+        $done = 0; $left = 0; $gonePaths = @()
         if (Test-Path -LiteralPath $ngc) {
             foreach ($d in @(Get-ChildItem -LiteralPath $ngc -Directory -Force -ErrorAction Stop)) {
                 $f = Join-Path $d.FullName '1.dat'
                 if (-not (Test-Path -LiteralPath $f)) { continue }
                 if (Test-GoneSid ([Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($f)))) {
                     Stop-Service NgcCtnrSvc -Force -ErrorAction SilentlyContinue
-                    if (Remove-FolderSafe $d.FullName) { $done++ } else { $left++ }
+                    if (Remove-FolderSafe $d.FullName) { $done++; $gonePaths += $d.FullName } else { $left++ }
                 }
             }
         }
-        Add-Count 'Windows Hello (PIN y claves)' $done $left 'contenedores'
+        Add-Count 'Windows Hello (PIN y claves)' $done $left 'contenedores' $gonePaths
     }
     Invoke-Step 'Huella y cara (biometria)' -Shared {
         $svc = Get-Service WbioSrvc -ErrorAction SilentlyContinue
         $was = $svc -and $svc.Status -eq 'Running'
-        $r = [pscustomobject]@{ Done = 0; Left = 0 }
+        $r = [pscustomobject]@{ Done = 0; Left = 0; Gone = @() }
         try {
             if ($was) { Stop-Service WbioSrvc -Force -ErrorAction Stop }
             $r = Clear-FolderContent "$env:windir\System32\WinBioDatabase"
         } finally { if ($was) { Start-Service WbioSrvc -ErrorAction SilentlyContinue } }
-        Add-Count 'Huella y cara (biometria)' $r.Done $r.Left 'bases de plantillas'
+        Add-Count 'Huella y cara (biometria)' $r.Done $r.Left 'bases de plantillas' $r.Gone
     }
     Invoke-Step 'Ultimo usuario e inicio automatico' {
         $did = @()
@@ -473,10 +477,10 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
                 $did += 'inicio automatico con contrasena en claro'
             }
         }
-        if ($did.Count) { Add-Row 'Ultimo usuario e inicio automatico' 'BORRADO' ($did -join ', ') } else { Add-Row 'Ultimo usuario e inicio automatico' 'LIMPIO' 'no habia nada' }
+        if ($did.Count) { Add-Row 'Ultimo usuario e inicio automatico' 'BORRADO' ($did -join ', ') @($(if ($did -contains 'ultimo usuario') { $lu -replace '^HKLM:', 'HKLM' }), $(if ($did.Count -gt 1 -or $did -notcontains 'ultimo usuario') { $wl -replace '^HKLM:', 'HKLM' })) } else { Add-Row 'Ultimo usuario e inicio automatico' 'LIMPIO' 'no habia nada' }
     }
     Invoke-Step 'Registro del equipo por usuario' {
-        $done = 0; $left = 0
+        $done = 0; $left = 0; $gonePaths = @()
         $cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
         $roots = @('HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings', 'HKLM:\SYSTEM\CurrentControlSet\Services\dam\State\UserSettings', "$cv\Group Policy", "$cv\Group Policy\State", "$cv\Group Policy\DataStore",
             "$cv\AccountPicture\Users", 'HKLM:\SOFTWARE\Microsoft\IdentityStore\Cache', 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileGuid')
@@ -486,22 +490,22 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             if (-not $hit) { foreach ($v in $k.GetValueNames()) { $x = $k.GetValue($v); if ($x -is [string] -and $x -match "^$($Script:SidRx)$" -and (Test-GoneSid $x)) { $hit = $true; break } } }
             if (-not $hit) { continue }
             Remove-Item $k.PSPath -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path $k.PSPath) { $left++ } else { $done++ }
+            if (Test-Path $k.PSPath) { $left++ } else { $done++; $gonePaths += ($k.Name -replace '^HKEY_LOCAL_MACHINE', 'HKLM') }
         }
-        Add-Count 'Registro del equipo por usuario' $done $left 'claves'
+        Add-Count 'Registro del equipo por usuario' $done $left 'claves' $gonePaths
     }
     Invoke-Step 'Carpetas del equipo por usuario' {
-        $done = 0; $left = 0
+        $done = 0; $left = 0; $gonePaths = @()
         $roots = @("$env:ProgramData\Microsoft\GroupPolicy\Users", "$env:windir\System32\GroupPolicyUsers", "$env:SystemDrive\Users\Public\AccountPictures")
         $roots += @(Get-ChildItem -LiteralPath "$env:ProgramData\Packages" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
         foreach ($d in $internal) { $roots += "$d\`$Recycle.Bin", "$d\OneDriveTemp" }
         foreach ($r in $roots) {
-            foreach ($d in @(Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-GoneSid $_.Name })) { if (Remove-FolderSafe $d.FullName) { $done++ } else { $left++ } }
+            foreach ($d in @(Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-GoneSid $_.Name })) { if (Remove-FolderSafe $d.FullName) { $done++; $gonePaths += $d.FullName } else { $left++ } }
         }
-        Add-Count 'Carpetas del equipo por usuario' $done $left 'papelera, fotos, directivas y datos de apps'
+        Add-Count 'Carpetas del equipo por usuario' $done $left 'papelera, fotos, directivas y datos de apps' $gonePaths
     }
     Invoke-Step 'Tareas programadas del usuario' {
-        $done = 0; $left = 0
+        $done = 0; $left = 0; $gonePaths = @()
         foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) {
             if ($t.TaskName -like 'NodeDeploy-Formateo-*') { continue }
             $uid = "$($t.Principal.UserId)"; $hit = Test-GoneSid $t.TaskName
@@ -510,9 +514,9 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
                 $hit = $DeletedSids -contains $uid
             }
             if (-not $hit) { continue }
-            try { Unregister-ScheduledTask -InputObject $t -Confirm:$false -ErrorAction Stop; $done++ } catch { $left++ }
+            try { Unregister-ScheduledTask -InputObject $t -Confirm:$false -ErrorAction Stop; $done++; $gonePaths += "$($t.TaskPath)$($t.TaskName)" } catch { $left++ }
         }
-        Add-Count 'Tareas programadas del usuario' $done $left 'tareas'
+        Add-Count 'Tareas programadas del usuario' $done $left 'tareas' $gonePaths
     }
     Invoke-Step 'Indice de busqueda' {
         # Guarda texto de los documentos y correos de todos. Windows lo rehace solo con lo que quede
@@ -530,28 +534,28 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             for ($i = 0; $i -lt 5; $i++) { $r = Clear-FolderContent $dir; if (-not $r.Left) { break }; Start-Sleep -Seconds 2 }
             if (Test-Path $key) { Set-ItemProperty $key -Name SetupCompletedSuccessfully -Value 0 -Type DWord -ErrorAction Stop }
         } finally { if ($svc) { & sc.exe config WSearch start= $mode | Out-Null; if ($mode -ne 'disabled') { Start-Service WSearch -ErrorAction SilentlyContinue } } }
-        if ($r.Left) { Add-Row 'Indice de busqueda' 'FALLO' "$($r.Left) elementos sin borrar en $dir" } else { Add-Row 'Indice de busqueda' 'BORRADO' 'Windows lo rehace solo' }
+        if ($r.Left) { Add-Row 'Indice de busqueda' 'FALLO' "$($r.Left) elementos sin borrar en $dir" } else { Add-Row 'Indice de busqueda' 'BORRADO' 'Windows lo rehace solo' $dir }
     }
     Invoke-Step 'Temporales, volcados y cache del sistema' {
-        $done = 0; $busy = 0
+        $done = 0; $busy = 0; $gonePaths = @()
         $sp = "$env:windir\System32\config\systemprofile"; $svcs = "$env:windir\ServiceProfiles"
         $dirs = @("$env:windir\Temp", "$env:windir\Prefetch", "$env:windir\Minidump", "$env:windir\LiveKernelReports")
         $dirs += 'ReportArchive', 'ReportQueue', 'Temp' | ForEach-Object { "$env:ProgramData\Microsoft\Windows\WER\$_" }
         foreach ($p in $sp, "$svcs\LocalService", "$svcs\NetworkService") { $dirs += 'Temp', 'CrashDumps', 'Microsoft\Windows\INetCache' | ForEach-Object { "$p\AppData\Local\$_" } }
-        foreach ($d in $dirs) { $r = Clear-FolderContent $d; $done += $r.Done; $busy += $r.Left }
+        foreach ($d in $dirs) { $r = Clear-FolderContent $d; $done += $r.Done; $busy += $r.Left; if ($r.Done) { $gonePaths += "$d ($($r.Done))" } }
         $dmp = "$env:windir\MEMORY.DMP"
-        if (Test-Path -LiteralPath $dmp) { Remove-Item -LiteralPath $dmp -Force -ErrorAction Stop; $done++ }
+        if (Test-Path -LiteralPath $dmp) { Remove-Item -LiteralPath $dmp -Force -ErrorAction Stop; $done++; $gonePaths += $dmp }
         # Lo que queda lo tiene abierto un servicio (antivirus, Windows): las sesiones de los usuarios ya estan cerradas
-        Add-Row 'Temporales, volcados y cache del sistema' $(if ($done) { 'BORRADO' } else { 'LIMPIO' }) "$done elementos$(if ($busy) { "; $busy en uso por servicios de Windows, se quedan" })"
+        Add-Row 'Temporales, volcados y cache del sistema' $(if ($done) { 'BORRADO' } else { 'LIMPIO' }) "$done elementos$(if ($busy) { "; $busy en uso por servicios de Windows, se quedan" })" $gonePaths
     }
     Invoke-Step 'Documentos en la cola de impresion' {
         $dir = "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue).DefaultSpoolDirectory)"
         if (-not $dir) { $dir = "$env:windir\System32\spool\PRINTERS" }
         $svc = Get-Service Spooler -ErrorAction SilentlyContinue; $was = $svc -and $svc.Status -eq 'Running'
-        $r = [pscustomobject]@{ Done = 0; Left = 0 }
+        $r = [pscustomobject]@{ Done = 0; Left = 0; Gone = @() }
         try { if ($was) { Stop-Service Spooler -Force -ErrorAction Stop }; $r = Clear-FolderContent $dir { param($i) $i.Extension -notin '.spl', '.shd', '.tmp' } }
         finally { if ($was) { Start-Service Spooler -ErrorAction SilentlyContinue } }
-        Add-Count 'Documentos en la cola de impresion' $r.Done $r.Left 'ficheros'
+        Add-Count 'Documentos en la cola de impresion' $r.Done $r.Left 'ficheros' $r.Gone
     }
     Invoke-Step 'Archivos sin conexion' -Shared {
         $ns = "$env:windir\CSC\v2.0.6\namespace"
@@ -560,7 +564,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\CSC\Parameters'
             if (-not (Test-Path $k)) { New-Item $k -Force -ErrorAction Stop | Out-Null }
             Set-ItemProperty $k -Name FormatDatabase -Value 1 -Type DWord -ErrorAction Stop
-            Add-Row 'Archivos sin conexion' 'AL REINICIAR' 'copias locales de carpetas de red: Windows las vacia al arrancar'
+            Add-Row 'Archivos sin conexion' 'AL REINICIAR' 'copias locales de carpetas de red: Windows las vacia al arrancar' $ns
         } else { Add-Row 'Archivos sin conexion' 'LIMPIO' 'no habia nada' }
     }
     Invoke-Step 'Redes Wi-Fi guardadas' -Shared {
@@ -578,7 +582,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
     Invoke-Step 'Carpetas publicas' -Shared {
         # Documentos publicos: se respeta la carpeta de una app instalada (p. ej. Wondershare)
         $apps = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | ForEach-Object { "$($_.DisplayName) $($_.Publisher)" })
-        $done = 0; $left = 0; $stay = New-Object System.Collections.Generic.List[string]
+        $done = 0; $left = 0; $gonePaths = @(); $stay = New-Object System.Collections.Generic.List[string]
         $pubKeep = {
             param($i)
             if ($i.Name -eq 'desktop.ini' -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
@@ -586,9 +590,9 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             if ($i.PSIsContainer -and $i.Name.Length -ge 4 -and @($apps | Where-Object { $_.IndexOf($i.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { $stay.Add($i.FullName); return $true }
             return $false
         }
-        foreach ($n in 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos') { $r = Clear-FolderContent "$env:SystemDrive\Users\Public\$n" $pubKeep; $done += $r.Done; $left += $r.Left }
-        $r = Clear-FolderContent "$env:SystemDrive\Users\Public\Desktop" { param($i) (& $pubKeep $i) -or $i.Extension -in '.lnk', '.url' }; $done += $r.Done; $left += $r.Left
-        Add-Count 'Carpetas publicas' $done $left 'elementos'
+        foreach ($n in 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos') { $r = Clear-FolderContent "$env:SystemDrive\Users\Public\$n" $pubKeep; $done += $r.Done; $left += $r.Left; $gonePaths += $r.Gone }
+        $r = Clear-FolderContent "$env:SystemDrive\Users\Public\Desktop" { param($i) (& $pubKeep $i) -or $i.Extension -in '.lnk', '.url' }; $done += $r.Done; $left += $r.Left; $gonePaths += $r.Gone
+        Add-Count 'Carpetas publicas' $done $left 'elementos' $gonePaths
         foreach ($s in $stay) { Add-Row 'Carpetas publicas' 'SE QUEDA' "$s (de una app instalada)" }
     }
     Invoke-Step 'Windows anterior' {
@@ -658,6 +662,41 @@ function Write-Acta($Rows, [string[]]$Deleted, [string]$Moment, [string[]]$Waiti
     Write-Log "Acta: $file | $verdict | SHA-256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
     return [pscustomobject]@{ File = $file; Verdict = $verdict; Fails = $bad.Count }
 }
+#region Log del escritorio: lo borrado, con rutas y tiempos, para ver de un vistazo si ha ido bien
+function Get-ProfileCertificates([string]$Path) {
+    # Certificados personales que se van con el perfil (se leen del fichero: la sesion de ese usuario no esta abierta)
+    if (-not $Path) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Path 'AppData\Roaming\Microsoft\SystemCertificates\My\Certificates') -File -Force -ErrorAction SilentlyContinue)) {
+        try { $c = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (,[IO.File]::ReadAllBytes($f.FullName)); "$($c.Subject) | caduca $($c.NotAfter.ToString('yyyy-MM-dd')) | $($c.Thumbprint)" }
+        catch { "$($f.Name) (no se pudo leer)" }
+    }
+}
+function Format-LogItems([string[]]$Items, [int]$Max = 15) {
+    $Items = @($Items | Where-Object { $_ })
+    foreach ($i in @($Items | Select-Object -First $Max)) { "      $i" }
+    if ($Items.Count -gt $Max) { "      ... y $($Items.Count - $Max) mas" }
+}
+function Format-TraceLines($Rows) {
+    $mark = @{ 'BORRADO' = '[OK]'; 'FALLO' = '[X]'; 'REVISAR' = '[!]'; 'OMITIDO' = '[-]'; 'AL REINICIAR' = '[..]' }
+    foreach ($r in @($Rows | Where-Object { $mark.ContainsKey("$($_.Status)") })) {
+        ('{0,-6}{1,-44}{2,8}' -f $mark["$($r.Status)"], $r.Area, $(if ($r.Secs) { "$($r.Secs) s" } else { '' })).TrimEnd()
+        "      $($r.Detail)"
+        Format-LogItems $r.Items
+    }
+    $none = @($Rows | Where-Object Status -eq 'LIMPIO' | ForEach-Object { $_.Area })
+    if ($none.Count) { ''; 'NO HABIA NADA'; $none | ForEach-Object { "      $_" } }
+    $stay = @($Rows | Where-Object Status -eq 'SE QUEDA')
+    if ($stay.Count) { ''; 'SE QUEDA'; $stay | ForEach-Object { "      $($_.Area): $($_.Detail)" } }
+}
+function Write-DesktopLog([string]$Result, [string[]]$Body = @()) {
+    # En el escritorio de quien lo lanza, no en el publico: lleva nombres de los usuarios anteriores
+    if (-not $Script:DesktopLog) { return }
+    $l = @("FORMATEO    $env:COMPUTERNAME", "Resultado   $Result", "Inicio      $($Script:StartTime.ToString('yyyy-MM-dd HH:mm:ss'))") + $Body
+    try { Set-Content -LiteralPath $Script:DesktopLog -Value $l -Encoding UTF8 -ErrorAction Stop }
+    catch { Write-Log "No se pudo escribir el log del escritorio: $($_.Exception.Message)" 'WARN'; $Script:DesktopLog = '' }
+}
+#endregion
+
 # Modo -Rastro: lo lanza Invoke-TraceAsSystem en una tarea de SYSTEM; el encargo y el resultado van en la carpeta de informes
 if ($Rastro) {
     $job = Get-Content -LiteralPath $Rastro -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -697,9 +736,23 @@ if ($Pendientes) {
     }
     # El rastro de estos usuarios: en la pasada anterior su perfil aun existia. Si algo falla queda en el acta, sin reintentos
     try {
-        $acta = Write-Acta (Invoke-TraceCleanup -SessionSid '' -DeletedSids @($Pendientes -split '[,;\s]+')) $bootDone 'al arrancar, continuacion del acta anterior' @() $bootFail
+        $bootRows = @(Invoke-TraceCleanup -SessionSid '' -DeletedSids @($Pendientes -split '[,;\s]+'))
+        $acta = Write-Acta $bootRows $bootDone 'al arrancar, continuacion del acta anterior' @() $bootFail
         Write-Log "Rastro: $($acta.Verdict)" $(if ($acta.Fails) { 'WARN' } else { 'OK' })
     } catch { Write-Log "Rastro: $($_.Exception.Message)" 'ERROR' }
+    # El log del escritorio decia PENDIENTE DE REINICIO: se completa con lo borrado ahora
+    $ptr = Join-Path $logDir 'escritorio.ruta'
+    try {
+        $desk = "$(Get-Content -LiteralPath $ptr -TotalCount 1 -Encoding UTF8 -ErrorAction Stop)"
+        if ($desk -and (Test-Path -LiteralPath $desk)) {
+            $bad = $left + @($bootRows | Where-Object Status -eq 'FALLO').Count
+            $final = if ($bad) { "CON FALLOS ($bad), completado al reiniciar" } else { 'OK, completado al reiniciar' }
+            $txt = @(Get-Content -LiteralPath $desk -Encoding UTF8 | ForEach-Object { if ($_ -match '^Resultado   ') { "Resultado   $final" } else { $_ } })
+            $txt += @('', "AL REINICIAR   $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')") + @($bootDone | ForEach-Object { "[OK]  $_" }) + @($bootFail | ForEach-Object { "[X]   $_" }) + @(Format-TraceLines @($bootRows | Where-Object Status -in 'BORRADO', 'FALLO', 'AL REINICIAR'))   # lo demas ya esta arriba
+            Set-Content -LiteralPath $desk -Value $txt -Encoding UTF8 -ErrorAction Stop
+        }
+        if (-not $left) { Remove-Item -LiteralPath $ptr -Force -ErrorAction SilentlyContinue }
+    } catch { Write-Log "Log del escritorio sin completar: $($_.Exception.Message)" }
     if (-not $left) {
         Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "RESULTADO: OK. Perfiles pendientes borrados; tarea $($Script:PendingTaskName) quitada." 'OK'
@@ -1182,6 +1235,14 @@ $skipped = New-Object System.Collections.Generic.List[string]
 $warns   = New-Object System.Collections.Generic.List[string]
 $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 
+# Se escribe ya: si la pasada se corta a medias, en el escritorio queda EN CURSO y no parece que haya ido bien
+$Script:StartTime = Get-Date
+$swAll = [Diagnostics.Stopwatch]::StartNew()
+$desktop = [Environment]::GetFolderPath('DesktopDirectory')
+$Script:DesktopLog = if ($desktop -and (Test-Path -LiteralPath $desktop)) { Join-Path $desktop "Formateo_$($env:COMPUTERNAME)_$stamp.txt" } else { '' }
+$itemInfo = @{}   # etiqueta -> segundos y certificados
+Write-DesktopLog 'EN CURSO (si sigue asi, se corto a medias)' @(@('', 'POR BORRAR') + @($toDelete | ForEach-Object { "      $($_.Label)  $($_.Path)" }))
+
 # 3a) Cerrar las sesiones de los usuarios que se borran
 $loaded = @($toDelete | Where-Object Loaded)
 if ($loaded.Count) {
@@ -1224,6 +1285,8 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
     $d = $toDelete[$n]
     $free0 = [double]$drive.TotalFreeSpace
     $localSid = if ($d.Local) { $d.Local.SID.Value } else { '' }
+    $info = [pscustomobject]@{ Secs = 0; Certs = @(Get-ProfileCertificates $d.Path); Notes = @() }; $itemInfo[$n] = $info
+    $secs0 = $sw.Elapsed.TotalSeconds
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script:DeleteWorker).AddArgument($d.Kind).AddArgument("$($d.Sid)").AddArgument("$($d.Path)").AddArgument($localSid).AddArgument($plKey)
     $async = $ps.BeginInvoke()   # no $h: PowerShell no distingue mayusculas y $H es el simbolo de los titulos
@@ -1241,6 +1304,7 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
     $ps.Dispose()
     if (-not $res) { $res = [pscustomobject]@{ Status = 'error'; Notes = @('el borrado no devolvio resultado') } }
     foreach ($note in $res.Notes) { Write-Log "$($d.Label): $note" 'WARN' }
+    $info.Secs = $sw.Elapsed.TotalSeconds - $secs0; $info.Notes = @($res.Notes)
     $doneW += $weights[$n]
     Clear-ProgressLine
     switch ($res.Status) {
@@ -1264,12 +1328,13 @@ if ($toDelete.Count) {
 }
 
 # 3d) Papelera de lo que ya no tiene perfil
+$binGone = @()
 if ($delSids.Count) {
     $liveSids = @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | ForEach-Object { $_.SID })
     foreach ($drv in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue)) {
         Get-ChildItem -LiteralPath (Join-Path "$($drv.DeviceID)\" '$Recycle.Bin') -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object { $delSids -contains $_.Name -and $liveSids -notcontains $_.Name } |
-            ForEach-Object { if (Remove-FolderSafe $_.FullName) { Write-Log "Papelera borrada: $($_.FullName)" } }
+            ForEach-Object { if (Remove-FolderSafe $_.FullName) { $binGone += $_.FullName; Write-Log "Papelera borrada: $($_.FullName)" } }
     }
 }
 
@@ -1403,6 +1468,41 @@ else {
     Write-Log "== ERRORES DE POWERSHELL ($($Error.Count), los 50 ultimos) =="
     $ne = 0
     foreach ($e in $Error) { if ($ne++ -ge 50) { break }; Write-Log ("{0} | {1}" -f $e, ("$($e.InvocationInfo.PositionMessage)" -replace '\s+', ' ')) 'ERROR' }
+}
+# Log del escritorio, con el estado ya releido
+$fails = @($vfail) + @($errors | Where-Object { $e1 = $_; -not @($vfail | Where-Object { $_.StartsWith("${e1}:") }).Count } | ForEach-Object { "$($_): no se pudo borrar entero" })
+$fails += @($traceRows | Where-Object Status -eq 'FALLO' | ForEach-Object { "$($_.Area): $($_.Detail)" }) + @($Script:UnhandledText)
+if (-not $renameOk) { $fails += "nombre: sigue $env:COMPUTERNAME" }
+if (-not $domainOk) { $fails += 'dominio: no se pudo cambiar' }
+if ($pendAll.Count -and -not $pendingTask) { $fails += 'no se pudo programar el borrado al reiniciar: reinicia y vuelve a lanzarlo' }
+$rev = @($traceRows | Where-Object Status -eq 'REVISAR').Count
+$verdict = if ($ok) { "OK$(if ($rev) { ", $rev punto(s) que revisar a mano" })" } elseif ($pendOnly) { 'PENDIENTE DE REINICIO: lo que estaba en uso se borra al arrancar' } else { "CON FALLOS ($([Math]::Max(1, $fails.Count)))" }
+$b = New-Object System.Collections.Generic.List[string]
+$b.Add("Duracion    $(Format-Eta $swAll.Elapsed.TotalSeconds)")
+$b.Add("Liberado    $(Format-Size ([Math]::Max(0.0, $freeAfter - $freeBefore)))")
+$b.Add("Serie       $("$((Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue).SerialNumber)".Trim())")
+if ($newName -and $renameOk) { $b.Add("Nombre      $env:COMPUTERNAME -> $newName al reiniciar") }
+if ($targetDomain -and $domainOk) { $b.Add("Dominio     $dTxt al reiniciar") }
+if ($fails.Count) { $b.Add(''); $b.Add('FALLOS'); foreach ($x in $fails) { $b.Add("[X]   $x") } }
+if ($toDelete.Count) {
+    $b.Add(''); $b.Add("USUARIOS    $($toDelete.Count - $skipped.Count - $errors.Count) de $($toDelete.Count)")
+    for ($n = 0; $n -lt $toDelete.Count; $n++) {
+        $d = $toDelete[$n]; $info = $itemInfo[$n]
+        $m = if ($d.Sid -and $skipped -contains $d.Sid) { '[..]' } elseif ($errors -contains $d.Label -or @($vfail | Where-Object { $_.StartsWith("$($d.Label):") }).Count) { '[X]' } else { '[OK]' }
+        $b.Add(('{0,-6}{1,-34}{2,10}{3,8}' -f $m, $d.Label, $(if ($d.Bytes -gt 0) { Format-Size $d.Bytes } else { '' }), "$([Math]::Round($info.Secs, 1)) s"))
+        $b.Add("      $($d.Kind)$(if ($d.Path) { " | $($d.Path)" })")
+        if ($d.Sid) { $b.Add("      $($d.Sid)") }
+        foreach ($c in $info.Certs) { $b.Add("      certificado: $c") }
+        if ($m -ne '[OK]') { foreach ($x in $info.Notes) { $b.Add("      $x") } }
+    }
+    foreach ($x in $binGone) { $b.Add("      papelera: $x") }
+}
+if ($traceRows.Count) { $b.Add(''); $b.Add('RASTRO EN EL EQUIPO'); foreach ($x in @(Format-TraceLines $traceRows)) { $b.Add($x) } }
+$b.Add(''); $b.Add("Acta e informe completo: $logDir")
+Write-DesktopLog $verdict $b.ToArray()
+if ($Script:DesktopLog) {
+    Write-UiOk 'log en el escritorio' $Script:DesktopLog
+    if ($pendOnly) { try { Set-Content -LiteralPath (Join-Path $logDir 'escritorio.ruta') -Value $Script:DesktopLog -Encoding UTF8 -ErrorAction Stop } catch {} }
 }
 Say "Informe: $Script:LogFile"
 Save-ReportCopy

@@ -346,6 +346,7 @@ Se hace al final y solo en discos internos
 | `5` | Sin cambios |
 | `10` | Simulación |
 
+- Log en el escritorio de quien lo lanza: `Formateo_<equipo>_<fecha>.txt` (resultado, duración, rutas, certificados, fallos); `EN CURSO` si se cortó a medias
 - Acta: `Acta_<equipo>_<fecha>.txt`, guardar fuera del equipo
 - Ruta: `C:\Program Files\NodeDeploy\Formateo\informes\` (solo administradores) y copia en `Formateo\informes\`
 - Pide `SI` al elegir a mano, limpiar solo el rastro o cambiar de dominio
