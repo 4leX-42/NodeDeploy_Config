@@ -266,9 +266,9 @@ La carpeta `Formateo\` funciona sola, sin el resto de NodeDeploy
 | Cuentas | Cuentas locales, con o sin perfil |
 | Perfiles | Locales, de dominio, de Entra y huérfanos; carpetas sueltas de `C:\Users`; `ProfileList\<SID>` y `.bak` |
 | Certificados | Almacén del usuario (con el perfil); los de persona en `LocalMachine\My` ◆, con su clave privada |
-| Credenciales | Dominio en caché (`SECURITY\Cache\NL$n`) ◆; Entra y cuenta Microsoft (`CloudAPCache`) ◆ |
-| Windows Hello | Contenedores `Ngc` del SID; huella y cara (`WinBioDatabase`) ◆ |
-| Inicio de sesión | Último usuario (`LogonUI`); autologon con `DefaultPassword` |
+| Credenciales | Dominio en caché (`SECURITY\Cache\NL$n`) ◆ ⏸; Entra y cuenta Microsoft (`CloudAPCache`) ◆ ⏸ |
+| Windows Hello | Contenedores `Ngc` del SID ⏸; huella y cara (`WinBioDatabase`) ◆ |
+| Inicio de sesión | Último usuario (`LogonUI`); autologon con `DefaultPassword` ⏸ |
 | Wi-Fi | Perfiles guardados y sus claves ◆ |
 | Índice | Base de Windows Search (se regenera) |
 | Caché y temporales | `Windows\Temp`, `Prefetch`, `INetCache` y `Temp` de las cuentas de servicio |
@@ -282,6 +282,8 @@ La carpeta `Formateo\` funciona sola, sin el resto de NodeDeploy
 | Windows anterior | `Windows.old\Users` |
 | Copias de volumen | Puntos de restauración e instantáneas VSS |
 | Espacio libre | TRIM en SSD internos (ver *Borrado en disco*) |
+
+⏸ Desactivado por ahora. Se activa en `Formateo.ps1` con `$Script:BorrarCredenciales = $true`
 
 ◆ Se omite si se conserva otro perfil (acta `PARCIAL`)
 

@@ -61,6 +61,10 @@ param(
     [switch]$SinReinicio   # lo interpreta Pincha_pa_formatear.bat (aqui no hace nada)
 )
 
+# INTERRUPTOR: borrado de credenciales guardadas (dominio, Entra, Windows Hello e inicio automatico). Apagado mientras el
+# antivirus lo bloquee y corte la pasada; con el visto bueno de seguridad, cambiar $false por $true. Nada mas que tocar.
+$Script:BorrarCredenciales = $false
+
 $ErrorActionPreference = 'Continue'
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 # Todo lo del formateo (informes y la copia que ejecuta la tarea de SYSTEM) va en Program Files: un usuario normal no puede
@@ -531,6 +535,8 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
         if (-not @($all | Where-Object Personal).Count) { Add-Row 'Certificados de persona en el equipo' 'LIMPIO' 'no habia ninguno' }
         foreach ($c in @($all | Where-Object { -not $_.Personal })) { Add-Row 'Certificados del equipo' 'SE QUEDA' "$($c.Subject) | emisor $($c.Issuer)" }
     }
+    if (-not $Script:BorrarCredenciales) { Add-Row 'Credenciales guardadas' 'REVISAR' 'NO se borran, desactivado en el script: dominio, Entra, Windows Hello e inicio automatico' }
+    if ($Script:BorrarCredenciales) {
     Invoke-Step 'Credenciales de dominio en cache' -Shared {
         # NL$n se deja como la crea Windows vacia: mismo tamano, todo a cero menos el numero de version (bytes 40-43)
         $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SECURITY\Cache', $true)
@@ -569,6 +575,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
         }
         Add-Count 'Windows Hello (PIN y claves)' $done $left 'contenedores' $gonePaths
     }
+    }
     Invoke-Step 'Huella y cara (biometria)' -Shared {
         $svc = Get-Service WbioSrvc -ErrorAction SilentlyContinue
         $was = $svc -and $svc.Status -eq 'Running'
@@ -587,7 +594,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             $did += 'ultimo usuario'
         }
         $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-        $w = Get-ItemProperty $wl
+        $w = if ($Script:BorrarCredenciales) { Get-ItemProperty $wl }
         if ($w.DefaultPassword) {
             # Contrasena en claro: solo se respeta la de una cuenta local que sigue existiendo
             $leaf = ("$($w.DefaultUserName)" -split '[\\@]' | Where-Object { $_ })
@@ -1020,7 +1027,8 @@ function Show-TracePreview {
     $x = @(Get-ExtraFolders)
     if ($x.Count) { Say "fuera de los perfiles, NO se borra (mira si es del usuario): $($x -join '; ')" 'WARN' }
     foreach ($d in Get-InternalDrives) { $b = Get-BitLockerState $d; Say "BitLocker en $d $b" $(if ($b -eq 'cifrado y protegido') { 'INFO' } else { 'WARN' }) }
-    Say 'ademas: credenciales en cache, Windows Hello y biometria, indice, temporales, cola de impresion, puntos de restauracion y TRIM'
+    if (-not $Script:BorrarCredenciales) { Say 'credenciales guardadas: NO se borran (desactivado en el script)' 'WARN' }
+    Say "ademas: $(if ($Script:BorrarCredenciales) { 'credenciales en cache, Windows Hello, ' })biometria, indice, temporales, cola de impresion, puntos de restauracion y TRIM"
 }
 function Test-ProfileExists([string]$Sid) {
     [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$Sid'" -ErrorAction SilentlyContinue) -or
@@ -1634,7 +1642,7 @@ $verdictLine = if ($ok) { 'RESULTADO: OK, verificado. El usuario nuevo entra con
     else { 'RESULTADO: PARCIAL. Revisa los avisos; tras reiniciar se puede volver a lanzar.' }
 if ($live) {
     Write-Log $verdictLine $(if ($ok -or $pendOnly) { 'OK' } else { 'WARN' })
-    if ($ok) { Add-UiLine @('a', $(if ($doTrace -and $toDelete.Count -eq @($items).Count) { 'equipo limpio, comprobado' } elseif ($doTrace) { 'borrado lo elegido, comprobado' } else { 'hecho, comprobado' })) }
+    if ($ok) { Add-UiLine @('a', $(if ($doTrace -and -not $Script:BorrarCredenciales) { 'borrado y comprobado, menos las credenciales guardadas' } elseif ($doTrace -and $toDelete.Count -eq @($items).Count) { 'equipo limpio, comprobado' } elseif ($doTrace) { 'borrado lo elegido, comprobado' } else { 'hecho, comprobado' })) }
     elseif ($pendOnly) { Add-UiLine @('y', 'falta reiniciar: lo que estaba en uso se borra al arrancar') }
     else { Add-UiLine @('h', 'con fallos, mira el log') }
     Add-UiLine @('f', '')

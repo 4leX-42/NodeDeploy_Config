@@ -15,6 +15,10 @@ $out = 'C:\LabRun\reacond'
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $ps1 = 'C:\LabRun\Formateo\Formateo.ps1'
+# Pasadas 1-5 con el borrado de credenciales encendido; la 6, tal como viene el script (interruptor)
+$raw = [IO.File]::ReadAllText($ps1); $asShipped = 'C:\LabRun\Formateo\Formateo_entregado.ps1'
+[IO.File]::WriteAllText($asShipped, $raw)
+[IO.File]::WriteAllText($ps1, $raw.Replace('$Script:BorrarCredenciales = $false', '$Script:BorrarCredenciales = $true'))
 $checks = [ordered]@{}
 function Chk([string]$Name, [bool]$Ok) { $checks[$Name] = $Ok; Add-Content "$out\test.txt" ("{0} {1}" -f $(if ($Ok) { '[OK]  ' } else { '[FAIL]' }), $Name) }
 
@@ -240,6 +244,26 @@ Chk 'pasada 5: log del escritorio OK, con duracion, usuarios, certificado y ruta
 Chk 'pasada 5: acta COMPLETO' ($a5 -match 'Resultado\s+COMPLETO')
 $rd = @((Get-Acl $logDir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' })
 Chk 'pasada 5: los usuarios no pueden leer informes ni actas' (-not $rd.Count)
+
+# 6) Con el interruptor apagado no se toca ninguna credencial, el resto se borra, sale 0 (el .bat reinicia) y queda dicho
+if ($raw.Contains('$Script:BorrarCredenciales = $false')) {
+    $plant = Invoke-AsSystem "`$d = 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc\{lab-apagado}'; New-Item -ItemType Directory -Force `$d | Out-Null; [IO.File]::WriteAllBytes(`"`$d\1.dat`", [Text.Encoding]::Unicode.GetBytes('$ghost')); Set-Content C:\LabRun\sys.txt (Test-Path `"`$d\1.dat`")"
+    $wlk = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $wl0 = Get-ItemProperty $wlk
+    Set-ItemProperty $wlk -Name DefaultPassword -Value 'lab'; Set-ItemProperty $wlk -Name DefaultUserName -Value 'nadie.prueba'
+    $six = New-TestUser 'seis.prueba'
+    Set-Content 'C:\Windows\Temp\lab_resto.txt' 'resto'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $asShipped -Si -StatePath "$out\state6" *> "$out\pasada6_sin_credenciales.txt"
+    $rc6 = $LASTEXITCODE
+    Chk "pasada 6 (apagado): exit 0 (fue $rc6)" ($rc6 -eq 0)
+    $left6 = Invoke-AsSystem "Set-Content C:\LabRun\sys.txt (Test-Path 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc\{lab-apagado}\1.dat')"
+    Chk "pasada 6 (apagado): Hello e inicio automatico sin tocar ($plant $left6)" ($plant -eq 'True' -and $left6 -eq 'True' -and (Get-ItemProperty $wlk).DefaultPassword -eq 'lab')
+    Chk 'pasada 6 (apagado): usuario y temporales borrados' (-not ((Test-Path $six.Path) -or (Get-LocalUser -Name 'seis.prueba' -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Windows\Temp\lab_resto.txt')))
+    $a6 = "$(Get-Content (Get-ChildItem "$out\state6" -Filter 'Acta_*.txt' | Select-Object -Last 1).FullName -Raw)"
+    $dl6 = "$(& $deskLogs | Select-Object -Last 1)"
+    Chk 'pasada 6 (apagado): acta y log del escritorio dicen que no se borraron' ($a6 -match 'Credenciales guardadas \| NO se borran' -and $a6 -notmatch 'Credenciales de dominio|Credenciales de Entra|Windows Hello \(PIN' -and $dl6 -match '\[!\]\s+Credenciales guardadas')
+    foreach ($n in 'DefaultPassword', 'DefaultUserName') { if ($null -ne $wl0.$n) { Set-ItemProperty $wlk -Name $n -Value $wl0.$n } else { Remove-ItemProperty $wlk -Name $n -ErrorAction SilentlyContinue } }
+}
 
 Copy-Item (Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\informes\*.txt') $out -ErrorAction SilentlyContinue
 $all = -not ($checks.Values -contains $false)
