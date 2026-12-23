@@ -332,7 +332,6 @@ Se hace al final y solo en discos internos
 | `simular` | Lista lo que encuentra, sin cambios |
 | `-Conservar a,b` | No propone esas cuentas o carpetas |
 | `-ConservarWifi a,b` | Conserva otras Wi-Fi |
-| `-Tecnico x` `-Ticket n` | Datos del acta |
 | `-NuevoNombre AND-X` | Nombre sin preguntar |
 | `-Dominio 2` / `empresa.local` / `no` | Dominio sin menú |
 | `-SinReinicio` | No reinicia |

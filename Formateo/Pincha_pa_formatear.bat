@@ -13,7 +13,6 @@ REM  Parametros extra (se pasan tal cual a Formateo.ps1), p.ej.:
 REM     Pincha_pa_formatear.bat -Conservar juan.perez   (no proponer ese perfil; varios: a,b)
 REM     Pincha_pa_formatear.bat -NuevoNombre AND-JuanPerez
 REM     Pincha_pa_formatear.bat -Dominio 2              (sede 2 de Dominios.txt; o empresa.local / no)
-REM     Pincha_pa_formatear.bat -Tecnico ana.garcia -Ticket 12345   (datos para el acta)
 REM     Pincha_pa_formatear.bat -ConservarWifi Oficina  (las de Andersen ya se quedan)
 REM     Pincha_pa_formatear.bat -SinReinicio            (no reiniciar al terminar)
 REM  Con la sesion del Administrador local, desde el disco o su escritorio (no el de un usuario a borrar).

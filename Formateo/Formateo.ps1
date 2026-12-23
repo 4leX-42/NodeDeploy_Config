@@ -39,7 +39,6 @@
       -Conservar a,b       nunca proponer estas cuentas o carpetas (nombre, DOMINIO\nombre o carpeta de C:\Users).
       -NuevoNombre <n>     nombre nuevo sin preguntarlo (mismas reglas).
       -Dominio <d>         dominio sin el menu (empresa.local, numero de Dominios.txt o "no"); las credenciales se piden.
-      -Tecnico, -Ticket    datos para el acta (sin -Tecnico se pregunta).
       -ConservarWifi a,b   otras Wi-Fi guardadas que se quedan (las de Andersen y la conectada se quedan siempre).
       -StatePath <dir>     donde dejar copia del informe (el .bat pasa la carpeta informes\ de al lado).
     Salida: 0 = hecho y verificado (el .bat reinicia), 1 = parcial, 2 = no se puede, 4 = sin administrador,
@@ -56,8 +55,6 @@ param(
     [string]$NuevoNombre,
     [string]$Dominio,
     [string]$StatePath,
-    [string]$Tecnico,
-    [string]$Ticket,
     [string[]]$ConservarWifi = @(),
     [string]$Rastro,       # interno: encargo de la limpieza del rastro (lo lanza el propio script como SYSTEM)
     [string]$Pendientes,   # interno: SIDs que borra la tarea de arranque (la programa el propio script)
@@ -630,20 +627,18 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
     }
     return $rows.ToArray()
 }
-function Write-Acta($Rows, [string[]]$Deleted, [string]$Tecnico, [string]$Ticket, [string]$Moment, [string[]]$Waiting = @(), [string[]]$Failed = @()) {
-    # Evidencia para la auditoria: que equipo, quien, cuando, que se borro, como se comprobo y que queda pendiente
+function Write-Acta($Rows, [string[]]$Deleted, [string]$Moment, [string[]]$Waiting = @(), [string[]]$Failed = @()) {
+    # Evidencia para la auditoria: que equipo, cuando, que se borro, como se comprobo y que queda pendiente
     $Rows = @($Rows)
     $file = Join-Path $logDir "Acta_$($env:COMPUTERNAME)_$stamp.txt"
     $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue; $sys = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
     $disks = @(try { Get-PhysicalDisk -ErrorAction Stop | Where-Object { "$($_.BusType)" -ne 'USB' } | ForEach-Object { "$($_.FriendlyName) | $($_.MediaType) | serie $("$($_.SerialNumber)".Trim())" } } catch {})
     $bad = @($Rows | Where-Object Status -eq 'FALLO'); $rev = @($Rows | Where-Object Status -eq 'REVISAR'); $omi = @($Rows | Where-Object Status -eq 'OMITIDO')
     $verdict = if ($bad.Count + $Failed.Count) { "INCOMPLETO: $($bad.Count + $Failed.Count) fallo(s)" } elseif ($Waiting.Count) { 'PENDIENTE DE REINICIO: falta borrar lo que estaba en uso (acta aparte al arrancar)' } elseif ($omi.Count) { 'PARCIAL: se conserva el perfil de otra persona' } elseif ($rev.Count) { "COMPLETO, con $($rev.Count) punto(s) que revisar a mano" } else { 'COMPLETO' }
-    $or = { param($v) if ($v) { $v } else { '(sin indicar)' } }
     $l = New-Object System.Collections.Generic.List[string]
     $l.Add('ACTA DE BORRADO PARA REUTILIZAR UN EQUIPO')
     $l.Add('Evidencia para ISO/IEC 27001:2022, anexo A 7.14 (reutilizacion segura de equipos) y 8.10 (eliminacion de informacion)')
     $l.Add(''); $l.Add("Resultado   $verdict"); $l.Add("Fecha       $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') ($Moment)")
-    $l.Add("Tecnico     $(& $or $Tecnico)"); $l.Add("Ticket      $(& $or $Ticket)")
     $l.Add("Equipo      $env:COMPUTERNAME | $($sys.Manufacturer) $($sys.Model) | serie $("$($bios.SerialNumber)".Trim())")
     foreach ($d in $disks) { $l.Add("Disco       $d") }
     $l.Add(''); $l.Add('CUENTAS Y PERFILES BORRADOS')
@@ -702,7 +697,7 @@ if ($Pendientes) {
     }
     # El rastro de estos usuarios: en la pasada anterior su perfil aun existia. Si algo falla queda en el acta, sin reintentos
     try {
-        $acta = Write-Acta (Invoke-TraceCleanup -SessionSid '' -DeletedSids @($Pendientes -split '[,;\s]+')) $bootDone '' '' 'al arrancar, continuacion del acta anterior' @() $bootFail
+        $acta = Write-Acta (Invoke-TraceCleanup -SessionSid '' -DeletedSids @($Pendientes -split '[,;\s]+')) $bootDone 'al arrancar, continuacion del acta anterior' @() $bootFail
         Write-Log "Rastro: $($acta.Verdict)" $(if ($acta.Fails) { 'WARN' } else { 'OK' })
     } catch { Write-Log "Rastro: $($_.Exception.Message)" 'ERROR' }
     if (-not $left) {
@@ -1151,10 +1146,7 @@ if ($acts -contains 1 -and -not $toDelete.Count) { Write-UiNote 'no se borra nin
 if ($toDelete.Count) { Write-UiOk 'se libera aprox.' (Format-Size $totalBytes) }
 # La 1 es todo en uno: sin nada que borrar en la lista tambien limpia el rastro (no si se ha elegido no borrar nada)
 $doTrace = [bool]$toDelete.Count -or ($acts -contains 1 -and -not @($items).Count)
-if ($doTrace) {
-    Show-TracePreview
-    if (-not $Tecnico -and -not $Si) { $Tecnico = Read-UiText 'tecnico que lo hace, para el acta (Enter = en blanco)' }
-}
+if ($doTrace) { Show-TracePreview }
 if ($newName) { Write-UiOk 'nombre del equipo' "$env:COMPUTERNAME -> $newName (al reiniciar)"; Write-Log "Renombrar: $env:COMPUTERNAME -> $newName" }
 if ($targetDomain) {
     $dTxt = if ($targetDomain -eq 'no') { "$curDomain -> sin dominio (WORKGROUP)" } elseif ($curDomain) { "$curDomain -> $targetDomain" } else { "sin dominio -> $targetDomain" }
@@ -1300,7 +1292,7 @@ if ($doTrace) {
     $lineOf = { "$($_.Label) | $($_.Kind) | $($_.Sid) | $($_.Path)" }
     $okDel = @($toDelete | Where-Object { -not ($_.Sid -and $skipped -contains $_.Sid) -and $errors -notcontains $_.Label } | ForEach-Object $lineOf)
     try {
-        $acta = Write-Acta $traceRows $okDel $Tecnico $Ticket 'con la sesion del tecnico' @($toDelete | Where-Object { $_.Sid -and $skipped -contains $_.Sid } | ForEach-Object $lineOf) @($errors)
+        $acta = Write-Acta $traceRows $okDel 'durante el formateo' @($toDelete | Where-Object { $_.Sid -and $skipped -contains $_.Sid } | ForEach-Object $lineOf) @($errors)
         $Script:ActaFile = $acta.File
     } catch { $Script:Unhandled++; Say "No se pudo escribir el acta: $($_.Exception.Message)" 'ERROR' }
     # La copia protegida solo se queda si la usa la tarea de arranque
