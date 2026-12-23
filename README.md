@@ -19,81 +19,87 @@ Informe: `NodeDeploy_Run\POSTVALIDATE_REPORT.md`. Si todo quedó bien, la carpet
 
 ## <img src="https://api.iconify.design/lucide/refresh-ccw.svg?color=%238b949e" width="18" align="top"> Formateo (portátil usado → usuario nuevo)
 
-Borra usuarios anteriores y su rastro. Conserva Windows, apps y dominio. Genera acta de borrado (ISO/IEC 27001:2022, A 7.14 y A 8.10). Carpeta autónoma: `Formateo\`.
+Borra los usuarios anteriores y lo que dejaron en el equipo, sin reinstalar Windows ni las apps ni sacarlo del dominio
 
-1. Sesión del **Administrador local**.
-2. `Formateo\Pincha_pa_formatear.bat` (`simular` = solo mirar).
-3. Elegir acciones (`1`, `2,3`, `1-3`), revisar el plan y confirmar.
-4. Verifica releyendo el equipo y reinicia a los 15 s (`shutdown /a` lo cancela).
+Cada pasada deja un acta de borrado para la ISO/IEC 27001:2022 (controles A 7.14 y A 8.10)
+
+1. Entra con el Administrador local
+2. Lanza `Formateo\Pincha_pa_formatear.bat` (con `simular` solo mira)
+3. Elige acciones (`1`, `2,3`, `1-3`) y revisa el plan
+4. Al terminar comprueba el resultado y reinicia a los 15 s (`shutdown /a` lo cancela)
+
+La carpeta `Formateo\` funciona sola, sin el resto de NodeDeploy
 
 | | Acción | Detalle |
 |---|---|---|
-| **1** | Borrar usuarios y rastro | `1` todo, `2` elegir (`1,3` o `2-4`), `0` nada. Sin perfiles que borrar, limpia solo el rastro |
-| **2** | Nombre del equipo | Máx. 15. Sin guion conserva el prefijo: `JuanPerez` → `AND-JuanPerez` |
-| **3** | Dominio | Sedes de `Dominios.txt`, otro a mano o `0` = grupo de trabajo |
+| 1 | Borrar usuarios y rastro | `1` todo, `2` elegir (`1,3` o `2-4`), `0` nada; si ya no hay perfiles, limpia solo el rastro |
+| 2 | Nombre del equipo | Máx. 15 caracteres; sin guion conserva el prefijo (`JuanPerez` queda `AND-JuanPerez`) |
+| 3 | Dominio | Sedes de `Dominios.txt`, otro a mano o `0` = grupo de trabajo |
 
 ### Qué elimina
 
 | Área | Elemento |
 |---|---|
-| **Cuentas** | Cuentas locales, con o sin perfil |
-| **Perfiles** | Locales, de dominio, de Entra y huérfanos; carpetas sueltas de `C:\Users`; `ProfileList\<SID>` y `.bak` |
-| **Certificados** | Almacén del usuario (con el perfil); los de persona en `LocalMachine\My` ◆, con su clave privada |
-| **Credenciales** | Dominio en caché (`SECURITY\Cache\NL$n`) ◆; Entra y cuenta Microsoft (`CloudAPCache`) ◆ |
-| **Windows Hello** | Contenedores `Ngc` del SID; huella y cara (`WinBioDatabase`) ◆ |
-| **Inicio de sesión** | Último usuario (`LogonUI`); autologon con `DefaultPassword` |
-| **Wi-Fi** | Perfiles guardados y sus claves ◆ |
-| **Índice** | Base de Windows Search (se regenera) |
-| **Caché y temporales** | `Windows\Temp`, `Prefetch`, `INetCache` y `Temp` de las cuentas de servicio |
-| **Volcados** | `MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `CrashDumps`, informes WER |
-| **Impresión** | Documentos en cola (`.spl`, `.shd`) |
-| **Archivos sin conexión** | Caché `CSC`, al reiniciar ◆ |
-| **Registro por SID** | `bam`, `dam`, `Group Policy`, `IdentityStore`, `AccountPicture`, `ProfileGuid` |
-| **Carpetas por SID** | `$Recycle.Bin`, `OneDriveTemp`, `ProgramData\Packages`, `GroupPolicy\Users`, `GroupPolicyUsers`, `AccountPictures` |
-| **Tareas programadas** | Las del usuario o con su SID |
-| **Carpetas públicas** | Documentos, Descargas, Imágenes, Música, Vídeos y Escritorio ◆ |
-| **Windows anterior** | `Windows.old\Users` |
-| **Copias de volumen** | Puntos de restauración e instantáneas VSS |
-| **Espacio libre** | TRIM en SSD internos (ver *Borrado en disco*) |
+| Cuentas | Cuentas locales, con o sin perfil |
+| Perfiles | Locales, de dominio, de Entra y huérfanos; carpetas sueltas de `C:\Users`; `ProfileList\<SID>` y `.bak` |
+| Certificados | Almacén del usuario (con el perfil); los de persona en `LocalMachine\My` ◆, con su clave privada |
+| Credenciales | Dominio en caché (`SECURITY\Cache\NL$n`) ◆; Entra y cuenta Microsoft (`CloudAPCache`) ◆ |
+| Windows Hello | Contenedores `Ngc` del SID; huella y cara (`WinBioDatabase`) ◆ |
+| Inicio de sesión | Último usuario (`LogonUI`); autologon con `DefaultPassword` |
+| Wi-Fi | Perfiles guardados y sus claves ◆ |
+| Índice | Base de Windows Search (se regenera) |
+| Caché y temporales | `Windows\Temp`, `Prefetch`, `INetCache` y `Temp` de las cuentas de servicio |
+| Volcados | `MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `CrashDumps`, informes WER |
+| Impresión | Documentos en cola (`.spl`, `.shd`) |
+| Archivos sin conexión | Caché `CSC`, al reiniciar ◆ |
+| Registro por SID | `bam`, `dam`, `Group Policy`, `IdentityStore`, `AccountPicture`, `ProfileGuid` |
+| Carpetas por SID | `$Recycle.Bin`, `OneDriveTemp`, `ProgramData\Packages`, `GroupPolicy\Users`, `GroupPolicyUsers`, `AccountPictures` |
+| Tareas programadas | Las del usuario o con su SID |
+| Carpetas públicas | Documentos, Descargas, Imágenes, Música, Vídeos y Escritorio ◆ |
+| Windows anterior | `Windows.old\Users` |
+| Copias de volumen | Puntos de restauración e instantáneas VSS |
+| Espacio libre | TRIM en SSD internos (ver *Borrado en disco*) |
 
-◆ Compartido: se omite si se conserva el perfil de otra persona (acta `PARCIAL`).
+◆ No se toca si se conserva el perfil de otra persona; el acta sale entonces como `PARCIAL`
 
 ### Qué conserva
 
 | Área | Elemento |
 |---|---|
-| **Sistema** | Windows, apps, grupos, impresoras |
-| **Identidad** | Unión al dominio, a Entra y a Intune |
-| **Cuentas** | Sesión actual, Administrador (`-500`), Invitado e internas |
-| **Certificados** | Los del equipo: Intune, Entra, dominio, apps |
-| **Wi-Fi** | `Andersen*`, la conectada y las de directiva |
-| **Registros de eventos** | Todos (evidencia, A 8.15) |
-| **Carpetas públicas** | Accesos directos y carpetas de apps instaladas |
+| Sistema | Windows, apps, grupos, impresoras |
+| Identidad | Unión al dominio, a Entra y a Intune |
+| Cuentas | Sesión actual, Administrador (`-500`), Invitado e internas |
+| Certificados | Los del equipo: Intune, Entra, dominio, apps |
+| Wi-Fi | `Andersen*`, la conectada y las de directiva |
+| Registros de eventos | Todos (evidencia, A 8.15) |
+| Carpetas públicas | Accesos directos y carpetas de apps instaladas |
 
 ### Borrado en disco
 
-Último paso, con todo ya eliminado. Solo discos internos: los USB se excluyen.
+Se hace al final y solo en discos internos
 
 | Disco | Qué hace | Acta |
 |---|---|---|
-| **SSD** | `Optimize-Volume -ReTrim`: marca como descartados todos los bloques libres | `BORRADO` |
-| **Tipo desconocido** | Envía TRIM igual | `REVISAR` |
-| **TRIM desactivado en Windows** | Nada. `fsutil behavior set DisableDeleteNotify 0` y repetir | `REVISAR` |
-| **SSD sin soporte de TRIM** | Nada. `cipher /w:C:\` a mano (horas) | `REVISAR` |
-| **HDD** | Nada: lo borrado es recuperable. `cipher /w:C:\` a mano (horas) | `REVISAR` |
+| SSD | Envía TRIM a todo el espacio libre (`Optimize-Volume -ReTrim`) | `BORRADO` |
+| Tipo desconocido | Envía TRIM igual | `REVISAR` |
+| TRIM desactivado en Windows | No envía TRIM; ejecuta `fsutil behavior set DisableDeleteNotify 0` y repite | `REVISAR` |
+| SSD sin soporte de TRIM | No sobrescribe; `cipher /w:C:\` a mano, tarda horas | `REVISAR` |
+| HDD | No sobrescribe y lo borrado se puede recuperar; `cipher /w:C:\` a mano, tarda horas | `REVISAR` |
 
-- **Alcance**: TRIM dificulta la recuperación, no la certifica. El borrado físico lo decide el firmware del SSD.
-- **BitLocker**: con el volumen cifrado, los restos no se leen sin la clave. El acta registra su estado; no se activa ni se rota la clave.
-- **Baja, venta o datos muy sensibles**: borrado seguro del fabricante (NVMe Sanitize, BIOS) o destrucción. Este script es para reutilización interna.
+- El firmware del SSD decide cuándo borra los bloques, así que TRIM no garantiza que los datos sean irrecuperables
+- Con BitLocker activo los restos no se leen sin la clave; el script anota su estado en el acta, pero no lo activa ni rota la clave
+- Si el equipo se vende, se da de baja o tuvo datos muy sensibles, usa el borrado seguro del fabricante (NVMe Sanitize o BIOS) o destruye el disco
 
-### Qué solo avisa
+### Qué queda para revisar a mano
 
-| Aviso | Acción manual |
+| Caso | Qué hacer |
 |---|---|
-| Datos fuera de los perfiles (`C:\Datos`...) | Revisar y borrar si son del usuario |
+| Datos fuera de los perfiles (`C:\Datos`...) | Borrarlos si son del usuario |
 | BitLocker inactivo | Activarlo |
 | Disco mecánico o sin TRIM | Ver *Borrado en disco* |
-| Fuera del equipo | Usuario principal en Intune, rotar la clave de BitLocker, revocar certificados |
+| Usuario principal en Intune | Cambiarlo |
+| Clave de recuperación de BitLocker | Rotarla |
+| Certificados emitidos por la empresa | Revocarlos |
 
 <details>
 <summary><img src="https://api.iconify.design/lucide/list.svg?color=%238b949e" width="18" align="top"> <b>Parámetros, acta y resultados</b></summary>
@@ -111,20 +117,20 @@ Borra usuarios anteriores y su rastro. Conserva Windows, apps y dominio. Genera 
 | Salida | Significado |
 |---|---|
 | `0` | Hecho y verificado |
-| `1` | Parcial: ver informe |
+| `1` | Parcial, el informe dice qué falló |
 | `2` | Parámetro no válido o no se puede |
-| `3` | Perfil en uso: cuenta local desactivada, se borra al arrancar |
+| `3` | Perfil en uso; desactiva la cuenta local y lo borra al arrancar |
 | `4` | Sin administrador |
 | `5` | Sin cambios |
 | `10` | Simulación |
 
-- **Acta**: `Acta_<equipo>_<fecha>.txt`, con serie, técnico, ticket, borrado, fallos y pendientes. Archivar fuera del equipo.
-- **Ruta**: `C:\Program Files\NodeDeploy\Formateo\informes\` (solo administradores) y copia en `Formateo\informes\`.
-- **Confirmación**: `SI` al elegir a mano, limpiar solo el rastro o cambiar de dominio.
-- **Primer inicio de sesión**: necesita red (sin credenciales en caché).
-- **Autoborrado**: si va bien y la carpeta está en un escritorio de `C:`, se elimina.
-- **Dominio**: solo desde una cuenta local. Sin relación de confianza: opción 3 o `Test-ComputerSecureChannel -Repair`.
-- **Prueba**: `pwsh -File Lab\Test-FormateoLab.ps1` (VMware). Sin cubrir: dominio, Entra, Wi-Fi, biometría real, TRIM y bloqueo por antivirus.
+- El acta (`Acta_<equipo>_<fecha>.txt`) recoge número de serie, técnico, ticket, lo borrado, los fallos y lo pendiente; guárdala fuera del equipo
+- Acta e informe quedan en `C:\Program Files\NodeDeploy\Formateo\informes\`, que solo leen los administradores, con copia en `Formateo\informes\`
+- Pide escribir `SI` al elegir a mano, limpiar solo el rastro o cambiar de dominio
+- El usuario nuevo necesita red la primera vez, porque no quedan credenciales en caché
+- Si todo va bien y la carpeta está en un escritorio de `C:`, se borra sola
+- El dominio solo se cambia desde una cuenta local; si el equipo perdió la relación de confianza, usa la opción 3 o `Test-ComputerSecureChannel -Repair`
+- `pwsh -File Lab\Test-FormateoLab.ps1` lo prueba en VMware; faltan por probar dominio, Entra, Wi-Fi, biometría real, TRIM y bloqueos del antivirus
 </details>
 
 ## <img src="https://api.iconify.design/lucide/laptop.svg?color=%238b949e" width="18" align="top"> Equipos
