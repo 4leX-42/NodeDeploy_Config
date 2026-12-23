@@ -349,7 +349,7 @@ Se hace al final y solo en discos internos
 - Log en el escritorio de quien lo lanza: `Formateo_<equipo>_<fecha>.txt` (resultado, duración, rutas, certificados, fallos); `EN CURSO` si se cortó a medias
 - Acta: `Acta_<equipo>_<fecha>.txt`, guardar fuera del equipo
 - Ruta: `C:\Program Files\NodeDeploy\Formateo\informes\` (solo administradores) y copia en `Formateo\informes\`
-- Pide `SI` al elegir a mano, limpiar solo el rastro o cambiar de dominio
+- Pide `SI` (o `si`) al elegir a mano, limpiar solo el rastro o cambiar de dominio
 - Primer inicio de sesión del usuario nuevo: con red
 - Carpeta en un escritorio de `C:`: se borra sola si todo va bien
 - Dominio: solo desde una cuenta local; sin relación de confianza, opción 3 o `Test-ComputerSecureChannel -Repair`
