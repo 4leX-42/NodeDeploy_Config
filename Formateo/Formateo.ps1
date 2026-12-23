@@ -82,7 +82,7 @@ $Script:Bar1 = [string][char]0x2501; $Script:Bar0 = [string][char]0x2500
 $Script:UiEsc = [string][char]27
 $Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78' }
 $Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow' }   # consola sin color de 24 bits
-$Script:Ui = @{ Live = $false; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
+$Script:Ui = @{ Live = $false; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
     Head = ''; Body = (New-Object System.Collections.Generic.List[object]); Alerts = (New-Object System.Collections.Generic.List[string]); Dyn = @(); Prev = @(); Shown = -1 }
 
 function Start-Ui {
@@ -123,7 +123,7 @@ function Write-SegPlain($Seg) {
     Write-Host ''
 }
 function Update-Ui {
-    if (-not $Script:Ui.Live) { return }
+    if (-not $Script:Ui.Live -or $Script:Ui.Hold) { return }   # Hold: se juntan lineas y se pintan de una vez
     $u = $Script:Ui; $w = Get-UiWidth
     $rows = New-Object System.Collections.Generic.List[object]
     $rows.Add(@('f', '')); $rows.Add((Join-LeftRight @('f', '  formateo') @('m', $u.Head) ($w - 1))); $rows.Add(@('f', ''))
@@ -207,7 +207,7 @@ function Write-UiOption([string]$Key, [string]$Text, [string]$Hint = '') {
 }
 function Read-UiText([string]$Label, [switch]$Secret) {
     $u = $Script:Ui
-    if ($u.Live) { $u.Dyn = @(@('f', ''), @('m', $Label), @('a', "$($Script:UiPrompt) ")); $u.Prompt = $true; Update-Ui }
+    if ($u.Live) { $u.Dyn = @(@('f', ''), @('m', $Label), @('a', "$($Script:UiPrompt) ")); $u.Prompt = $true; $u.Hold = $false; Update-Ui; if ($u.OnPrompt) { $job = $u.OnPrompt; $u.OnPrompt = $null; & $job } }
     else { Write-Host "  $($Script:UiPrompt) $Label  " -NoNewline }
     try { if ($Secret) { return (Read-Host -AsSecureString) } else { return "$(Read-Host)".Trim() } }
     finally { if ($u.Live) { $u.Prompt = $false; $u.Dyn = @(); $u.Prev = @(); if ($u.Shown -lt 0) { Clear-Host } } }
@@ -246,9 +246,32 @@ function Get-FolderBytes([string]$Path) {
     # Tamano con robocopy /L (no copia nada, no sigue uniones y aguanta rutas largas). -1 = no se pudo medir.
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return 0 }
     $nul = Join-Path $env:TEMP ('nd_medir_' + [guid]::NewGuid().ToString('N'))
+    $pre = $Script:SizeJobs[$Path]
+    if ($pre) {
+        $Script:SizeJobs.Remove($Path)
+        $txt = $pre.StandardOutput.ReadToEnd(); $pre.WaitForExit(); $pre.Dispose()
+        if ($txt -match '(?m)^\s*Bytes\s*:\s*(\d+)') { return [double]$matches[1] }
+    }
     $out = & robocopy.exe $Path $nul /L /E /XJ /BYTES /NFL /NDL /NJH /NP /R:0 /W:0 2>$null
     foreach ($l in $out) { if ($l -match '^\s*Bytes\s*:\s*(\d+)') { return [double]$matches[1] } }
     return -1
+}
+# Mientras se lee el menu se van midiendo los perfiles (solo lectura, 4 como mucho a la vez); el resto, al pedir la lista
+$Script:SizeJobs = @{}
+function Start-SizePrefetch {
+    try {
+        $own = @($mySid, $adminSid)
+        foreach ($p in @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { -not $_.Special -and $_.LocalPath -and $_.SID -match '^S-1-(5-21|12-1)-' -and $own -notcontains $_.SID } | Select-Object -First 4)) {
+            if (-not (Test-Path -LiteralPath $p.LocalPath)) { continue }
+            $si = New-Object Diagnostics.ProcessStartInfo 'robocopy.exe', ('"{0}" "{1}" /L /E /XJ /BYTES /NFL /NDL /NJH /NP /R:0 /W:0' -f $p.LocalPath.TrimEnd('\'), (Join-Path $env:TEMP ('nd_medir_' + [guid]::NewGuid().ToString('N'))))
+            $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $si.RedirectStandardOutput = $true
+            $Script:SizeJobs[$p.LocalPath] = [Diagnostics.Process]::Start($si)
+        }
+    } catch { Write-Log "Medicion adelantada: $($_.Exception.Message)" }
+}
+function Stop-SizePrefetch {
+    foreach ($p in @($Script:SizeJobs.Values)) { try { if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit(3000) | Out-Null }; $p.Dispose() } catch {} }
+    $Script:SizeJobs = @{}
 }
 function Remove-FolderSafe([string]$Path) {
     # rd /s /q no entra en las uniones (las borra como enlace): nunca borra fuera de la carpeta. \\?\ = rutas largas.
@@ -1042,7 +1065,12 @@ function Set-PendingTask([string[]]$Sids) {
 $ownTask = $false
 $ownPending = @()
 $Script:ForeignTaskRemoved = $false
-$oldTask = Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue
+# Se mira antes por COM: cargar el modulo ScheduledTasks cuesta de 2 a 4 s y casi nunca hay tarea
+function Test-TaskAbsent([string]$Name) {
+    try { $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $names = @($svc.GetFolder('\').GetTasks(1) | ForEach-Object { $_.Name }); return $names -notcontains $Name }
+    catch { if ($Error.Count) { $Error.RemoveAt(0) }; return $false }   # si no se puede saber, que lo mire Get-ScheduledTask
+}
+$oldTask = if (Test-TaskAbsent $Script:PendingTaskName) { $null } else { Get-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -ErrorAction SilentlyContinue }
 if ($oldTask) {
     $copyPath = Join-Path $Script:TaskCopyDir 'Formateo.ps1'
     $pattern = '^-NoProfile -ExecutionPolicy Bypass -File "' + [regex]::Escape($copyPath) + '" -Pendientes "(S-1-[\d-]+(?:,S-1-[\d-]+)*)"$'
@@ -1128,7 +1156,7 @@ function Find-Accounts {
     return [pscustomobject]@{ Items = $items.ToArray(); Kept = $kept.ToArray() }
 }
 function Show-Accounts($Found) {
-    Set-UiDyn
+    $Script:Ui.Hold = $true; Set-UiDyn
     Write-Log '== CUENTAS Y PERFILES =='
     if (-not $Found.Items.Count) { foreach ($k in $Found.Kept) { Write-UiOk 'se queda' $k; Write-Log "Se queda: $k" }; Say 'No hay cuentas ni perfiles de otros usuarios que borrar.' 'OK'; return }
     $w = (Get-UiWidth) - 6
@@ -1171,20 +1199,23 @@ if ($Si) {
     $acts = @(1) + @(if ($NuevoNombre) { 2 })
 } else {
     if ([Console]::IsInputRedirected) { Say "Sin consola para preguntar y sin -Si: no se cambia nada.$(Get-StateNote)" 'WARN'; exit 5 }
+    $Script:Ui.Hold = $true
     Write-UiOption '1' 'borrar usuarios y su rastro'
     Write-UiOption '2' 'cambiar el nombre' $env:COMPUTERNAME
     Write-UiOption '3' 'cambiar de dominio' $(if ($curDomain) { $curDomain } else { 'sin dominio' })
     Write-UiOption '0' 'salir'
     $pre = @(if ($NuevoNombre) { 2 }) + @(if ($Dominio) { 3 })
     $sel = $null
+    $Script:Ui.OnPrompt = { Start-SizePrefetch }
     while ($null -eq $sel) {
         $txt = Read-UiText 'una o varias, por ejemplo 1 o 1,2'
         if (-not $txt) { continue }   # Enter suelto (o una tecla que llego antes): se vuelve a preguntar
-        if ($txt -eq '0') { Say "Salir: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
+        if ($txt -eq '0') { Stop-SizePrefetch; Say "Salir: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
         $sel = ConvertFrom-Selection $txt 3
         if ($null -eq $sel) { Write-UiWarn 'escribe 1, 2, 3 (o varias separadas por coma) o 0' }
     }
     $acts = @(@($sel) + $pre | Sort-Object -Unique)
+    if ($acts -notcontains 1) { Stop-SizePrefetch }
 }
 Write-Log "Acciones: $($acts -join ',')"
 $Script:Ui.Steps = @(if (-not $Si) { 'acciones' }) + @(if ($acts -contains 1) { 'usuarios' }) + @(if ($acts -contains 2) { 'nombre' }) + @(if ($acts -contains 3) { 'dominio' }) +
@@ -1198,7 +1229,9 @@ $opt = ''
 if ($acts -contains 1) {
     Set-UiStep 'usuarios'
     $found = Find-Accounts
-    Show-Accounts $found
+    Stop-SizePrefetch
+    try { Show-Accounts $found } finally { $Script:Ui.Hold = $false }
+    Update-Ui
     if ($Script:TrustBroken) { Say 'El equipo ha perdido la relacion de confianza con el dominio (no resuelve algunas cuentas de dominio). Se puede borrar igual; para arreglarla: opcion 3 (volver a unirlo) o Test-ComputerSecureChannel -Repair -Credential DOMINIO\usuario.' 'WARN' }
     $items = @($found.Items)
     Set-UiSummary 'usuarios' 'no habia ninguno'
