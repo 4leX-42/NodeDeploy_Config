@@ -19,40 +19,112 @@ Informe: `NodeDeploy_Run\POSTVALIDATE_REPORT.md`. Si todo quedó bien, la carpet
 
 ## <img src="https://api.iconify.design/lucide/refresh-ccw.svg?color=%238b949e" width="18" align="top"> Formateo (portátil usado → usuario nuevo)
 
-Formateo "a nivel usuario": no formatea el disco, borra lo de los usuarios anteriores y deja Windows y las apps, en minutos. Carpeta aparte `Formateo\`: no hace falta copiar el resto de NodeDeploy (si la copias sola, lleva dentro su `Dominios.txt`). Tres acciones opcionales, sueltas o juntas; apps y ajustes del equipo se quedan.
+Borra usuarios anteriores y su rastro. Conserva Windows, apps y dominio. Genera acta de borrado (ISO/IEC 27001:2022, A 7.14 y A 8.10). Carpeta autónoma: `Formateo\`.
 
-1. Inicia sesión con el **Administrador local** (el que activa NodeDeploy).
-2. Lanza `Formateo\Pincha_pa_formatear.bat` y elige una o varias (`1`, `2,3`, `1-3`):
+1. Sesión del **Administrador local**.
+2. `Formateo\Pincha_pa_formatear.bat` (`simular` = solo mirar).
+3. Elegir acciones (`1`, `2,3`, `1-3`), revisar el plan y confirmar.
+4. Verifica releyendo el equipo y reinicia a los 15 s (`shutdown /a` lo cancela).
 
-| | Acción | Cómo |
+| | Acción | Detalle |
 |---|---|---|
-| **1** | Borrar cuentas y perfiles de usuarios anteriores | Lista numerada (cuenta, tipo, tamaño, último uso): **`1`** borra todo, `2` elige por número (`1,3` o `2-4`), `0` nada |
-| **2** | Cambiar el nombre del equipo | Enter lo deja igual. Sin guion conserva el prefijo: en `AND-PcViejo`, `JuanPerez` = `AND-JuanPerez` (máx. 15) |
-| **3** | Cambiar de dominio | Menú de sedes de `Dominios.txt` como en NodeDeploy, `Otro` a mano o `0` = sin dominio. Pide usuario para unir y, si ya estaba en otro, para sacarlo (Enter = el mismo) |
+| **1** | Borrar usuarios y rastro | `1` todo, `2` elegir (`1,3` o `2-4`), `0` nada. Sin perfiles que borrar, limpia solo el rastro |
+| **2** | Nombre del equipo | Máx. 15. Sin guion conserva el prefijo: `JuanPerez` → `AND-JuanPerez` |
+| **3** | Dominio | Sedes de `Dominios.txt`, otro a mano o `0` = grupo de trabajo |
 
-3. Plan en pantalla. Con `1 = todo` aplica directo; si eliges a mano o cambias de dominio, escribe `SI`.
-4. Borra con una barra de progreso y el tiempo que queda, verifica releyendo el equipo y reinicia a los 15 s (`shutdown /a` lo cancela). Nombre y dominio se aplican al reiniciar; si van juntos, en un solo paso.
-5. Si todo sale bien y la carpeta `Formateo` está en un escritorio de `C:` (copiada al portátil), se borra sola: el usuario nuevo no la ve. En el disco externo no se toca. Si algo falla, se queda y se abre el informe en el Bloc de notas: cualquier error, también los no previstos, queda escrito ahí.
+### Qué elimina
+
+| Área | Elemento |
+|---|---|
+| **Cuentas** | Cuentas locales, con o sin perfil |
+| **Perfiles** | Locales, de dominio, de Entra y huérfanos; carpetas sueltas de `C:\Users`; `ProfileList\<SID>` y `.bak` |
+| **Certificados** | Almacén del usuario (con el perfil); los de persona en `LocalMachine\My` ◆, con su clave privada |
+| **Credenciales** | Dominio en caché (`SECURITY\Cache\NL$n`) ◆; Entra y cuenta Microsoft (`CloudAPCache`) ◆ |
+| **Windows Hello** | Contenedores `Ngc` del SID; huella y cara (`WinBioDatabase`) ◆ |
+| **Inicio de sesión** | Último usuario (`LogonUI`); autologon con `DefaultPassword` |
+| **Wi-Fi** | Perfiles guardados y sus claves ◆ |
+| **Índice** | Base de Windows Search (se regenera) |
+| **Caché y temporales** | `Windows\Temp`, `Prefetch`, `INetCache` y `Temp` de las cuentas de servicio |
+| **Volcados** | `MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `CrashDumps`, informes WER |
+| **Impresión** | Documentos en cola (`.spl`, `.shd`) |
+| **Archivos sin conexión** | Caché `CSC`, al reiniciar ◆ |
+| **Registro por SID** | `bam`, `dam`, `Group Policy`, `IdentityStore`, `AccountPicture`, `ProfileGuid` |
+| **Carpetas por SID** | `$Recycle.Bin`, `OneDriveTemp`, `ProgramData\Packages`, `GroupPolicy\Users`, `GroupPolicyUsers`, `AccountPictures` |
+| **Tareas programadas** | Las del usuario o con su SID |
+| **Carpetas públicas** | Documentos, Descargas, Imágenes, Música, Vídeos y Escritorio ◆ |
+| **Windows anterior** | `Windows.old\Users` |
+| **Copias de volumen** | Puntos de restauración e instantáneas VSS |
+| **Espacio libre** | TRIM en SSD internos (ver *Borrado en disco*) |
+
+◆ Compartido: se omite si se conserva el perfil de otra persona (acta `PARCIAL`).
+
+### Qué conserva
+
+| Área | Elemento |
+|---|---|
+| **Sistema** | Windows, apps, grupos, impresoras |
+| **Identidad** | Unión al dominio, a Entra y a Intune |
+| **Cuentas** | Sesión actual, Administrador (`-500`), Invitado e internas |
+| **Certificados** | Los del equipo: Intune, Entra, dominio, apps |
+| **Wi-Fi** | `Andersen*`, la conectada y las de directiva |
+| **Registros de eventos** | Todos (evidencia, A 8.15) |
+| **Carpetas públicas** | Accesos directos y carpetas de apps instaladas |
+
+### Borrado en disco
+
+Último paso, con todo ya eliminado. Solo discos internos: los USB se excluyen.
+
+| Disco | Qué hace | Acta |
+|---|---|---|
+| **SSD** | `Optimize-Volume -ReTrim`: marca como descartados todos los bloques libres | `BORRADO` |
+| **Tipo desconocido** | Envía TRIM igual | `REVISAR` |
+| **TRIM desactivado en Windows** | Nada. `fsutil behavior set DisableDeleteNotify 0` y repetir | `REVISAR` |
+| **SSD sin soporte de TRIM** | Nada. `cipher /w:C:\` a mano (horas) | `REVISAR` |
+| **HDD** | Nada: lo borrado es recuperable. `cipher /w:C:\` a mano (horas) | `REVISAR` |
+
+- **Alcance**: TRIM dificulta la recuperación, no la certifica. El borrado físico lo decide el firmware del SSD.
+- **BitLocker**: con el volumen cifrado, los restos no se leen sin la clave. El acta registra su estado; no se activa ni se rota la clave.
+- **Baja, venta o datos muy sensibles**: borrado seguro del fabricante (NVMe Sanitize, BIOS) o destrucción. Este script es para reutilización interna.
+
+### Qué solo avisa
+
+| Aviso | Acción manual |
+|---|---|
+| Datos fuera de los perfiles (`C:\Datos`...) | Revisar y borrar si son del usuario |
+| BitLocker inactivo | Activarlo |
+| Disco mecánico o sin TRIM | Ver *Borrado en disco* |
+| Fuera del equipo | Usuario principal en Intune, rotar la clave de BitLocker, revocar certificados |
 
 <details>
-<summary><img src="https://api.iconify.design/lucide/list.svg?color=%238b949e" width="18" align="top"> <b>Qué localiza, qué no toca y por qué no Sysprep</b></summary>
+<summary><img src="https://api.iconify.design/lucide/list.svg?color=%238b949e" width="18" align="top"> <b>Parámetros, acta y resultados</b></summary>
 
-**Localiza**: cuentas locales con o sin perfil (se borran cuenta y perfil), perfiles de cuentas de dominio o Entra (se borra el perfil; la cuenta vive en el dominio), perfiles de cuentas que ya no existen y carpetas sueltas de `C:\Users`. También borra las entradas `.bak` del registro de perfiles y la papelera de lo borrado. Si alguno tiene la sesión abierta, se cierra.
-
-**Nunca**: la sesión que lo lanza, el Administrador local (SID -500), Invitado y las cuentas internas de Windows. No toca grupos, apps ni ajustes del equipo. El cambio de dominio solo se ofrece con la sesión de una cuenta local (si no, al salir del dominio no se podría entrar).
-
-| Quiero... | Comando |
+| Parámetro | Efecto |
 |---|---|
-| Ver qué encuentra (cuentas, nombre, dominio), sin tocar nada | `Pincha_pa_formatear.bat simular` |
-| Que no proponga un perfil | `Pincha_pa_formatear.bat -Conservar juan.perez` (varios: `a,b`) |
-| Nombre o dominio sin preguntarlos | `-NuevoNombre AND-JuanPerez` / `-Dominio 2` (sede 2), `-Dominio empresa.local` o `-Dominio no` |
-| Sin reinicio al terminar | `Pincha_pa_formatear.bat -SinReinicio` |
+| `simular` | Lista lo que encuentra, sin cambios |
+| `-Conservar a,b` | No propone esas cuentas o carpetas |
+| `-ConservarWifi a,b` | Conserva otras Wi-Fi |
+| `-Tecnico x` `-Ticket n` | Datos del acta |
+| `-NuevoNombre AND-X` | Nombre sin preguntar |
+| `-Dominio 2` / `empresa.local` / `no` | Dominio sin menú |
+| `-SinReinicio` | No reinicia |
 
-Informe: `C:\Program Files\NodeDeploy\Formateo\informes\` y copia en `Formateo\informes\`. Si un perfil sigue en uso tras cerrar su sesión (Windows tarda en soltarlo), sale `PENDIENTE DE REINICIO`: su cuenta local se desactiva ya y una tarea de arranque (SYSTEM, con una copia del script en `Program Files\NodeDeploy\Formateo` que solo pueden tocar los administradores; la tarea de una pasada anterior se quita siempre y se rehace si hace falta) lo borra al reiniciar, antes de que nadie inicie sesión, y se quita sola (informe aparte en la misma carpeta). Si el equipo perdió la relación de confianza con el dominio, lo avisa: se borra igual y se arregla con la opción 3 o `Test-ComputerSecureChannel -Repair`.
+| Salida | Significado |
+|---|---|
+| `0` | Hecho y verificado |
+| `1` | Parcial: ver informe |
+| `2` | Parámetro no válido o no se puede |
+| `3` | Perfil en uso: cuenta local desactivada, se borra al arrancar |
+| `4` | Sin administrador |
+| `5` | Sin cambios |
+| `10` | Simulación |
 
-**Por qué no Sysprep**: Microsoft no lo soporta en un Windows ya desplegado (solo para crear imágenes), saca el equipo del dominio, falla si se quitaron apps de la Store (lo hace `Optimize.ps1`) y, si falla una vez, ese Windows ya no admite otro Sysprep.
-
-Probado en el laboratorio el borrado, el nombre y el perfil en uso: `pwsh -File Lab\Test-FormateoLab.ps1` (devuelve una línea: `OK n/n` o lo que falla). El cambio de dominio usa `Add-Computer` / `Remove-Computer` como el cierre de NodeDeploy y no tiene prueba de laboratorio (la VM no tiene dominio).
+- **Acta**: `Acta_<equipo>_<fecha>.txt`, con serie, técnico, ticket, borrado, fallos y pendientes. Archivar fuera del equipo.
+- **Ruta**: `C:\Program Files\NodeDeploy\Formateo\informes\` (solo administradores) y copia en `Formateo\informes\`.
+- **Confirmación**: `SI` al elegir a mano, limpiar solo el rastro o cambiar de dominio.
+- **Primer inicio de sesión**: necesita red (sin credenciales en caché).
+- **Autoborrado**: si va bien y la carpeta está en un escritorio de `C:`, se elimina.
+- **Dominio**: solo desde una cuenta local. Sin relación de confianza: opción 3 o `Test-ComputerSecureChannel -Repair`.
+- **Prueba**: `pwsh -File Lab\Test-FormateoLab.ps1` (VMware). Sin cubrir: dominio, Entra, Wi-Fi, biometría real, TRIM y bloqueo por antivirus.
 </details>
 
 ## <img src="https://api.iconify.design/lucide/laptop.svg?color=%238b949e" width="18" align="top"> Equipos

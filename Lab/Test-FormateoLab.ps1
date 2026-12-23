@@ -28,6 +28,16 @@ try {
         Copy-ToLabGuest -Config $cfg -HostPath (Join-Path $repo 'Formateo\Formateo.ps1') -GuestPath 'C:\LabRun\Formateo\Formateo.ps1'
         Invoke-LabGuestScript -Config $cfg -ScriptPath (Join-Path $PSScriptRoot 'guest\Test-Formateo.ps1') | Out-Null
         Copy-FromLabGuest -Config $cfg -GuestPath 'C:\LabRun\reacond.zip' -HostPath "$OutDir\resultado.zip" | Out-Null
+        # Tras limpiar credenciales e indice, Windows tiene que arrancar y validar la contrasena (vmrun entra con ella)
+        $probe = Join-Path $PSScriptRoot 'guest\Test-FormateoReboot.ps1'
+        Invoke-LabGuestScript -Config $cfg -ScriptPath $probe -ScriptArgs '-Reiniciar' | Out-Null
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Seconds 5
+            # Mientras arranca, vmrun falla (sin VMware Tools): se reintenta
+            try { $reboot = Invoke-LabGuestScript -Config $cfg -ScriptPath $probe } catch { continue }
+            if ($reboot.ExitCode -in 0, 1) { break }
+        }
+        Copy-FromLabGuest -Config $cfg -GuestPath 'C:\LabRun\Test-FormateoReboot.out.log' -HostPath "$OutDir\reinicio.txt" | Out-Null
     } *> (Join-Path $OutDir 'lab.log')
 } catch {
     "FALLO del laboratorio: $($_.Exception.Message) (detalle: $OutDir\lab.log)"; exit 2
@@ -37,6 +47,9 @@ try {
 if (-not (Test-Path "$OutDir\resultado.zip")) { "FALLO: la VM no devolvio resultados (detalle: $OutDir\lab.log)"; exit 2 }
 Expand-Archive "$OutDir\resultado.zip" -DestinationPath $OutDir -Force
 $checks = (Get-Content "$OutDir\result.json" -Raw | ConvertFrom-Json).checks.PSObject.Properties
+$bad = @($checks | Where-Object { -not $_.Value })
+$rbOk = [bool](Select-String -Path "$OutDir\reinicio.txt" -Pattern '^OK' -Quiet -ErrorAction SilentlyContinue)
+$checks = @($checks) + [pscustomobject]@{ Name = 'reinicio: Windows arranca, valida la contrasena y levanta sus servicios (reinicio.txt)'; Value = $rbOk }
 $bad = @($checks | Where-Object { -not $_.Value })
 $n = @($checks).Count
 if (-not $bad.Count) { "OK $n/$n ($([int]$sw.Elapsed.TotalSeconds) s)"; exit 0 }

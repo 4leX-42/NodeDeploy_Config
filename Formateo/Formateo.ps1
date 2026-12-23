@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Formatea un portatil usado para otra persona. Tres acciones opcionales, sueltas o juntas:
-      1) borrar cuentas y perfiles de los usuarios anteriores (lista; 1 = todo, 2 = elegir);
+    Formatea un portatil usado para otra persona. Acciones opcionales, sueltas o juntas:
+      1) borrar cuentas y perfiles de los usuarios anteriores (lista; 1 = todo, 2 = elegir) y su rastro en el equipo;
       2) cambiar el nombre del equipo;
       3) cambiar de dominio (o unirlo, o sacarlo a grupo de trabajo), con el menu de sedes de NodeDeploy.
 
@@ -16,6 +16,11 @@
          - perfiles de cuentas que ya no existen y carpetas sueltas de C:\Users.
        Nunca: la sesion que lo ejecuta, el Administrador local (SID -500), Invitado y las cuentas internas de Windows.
        Tambien borra las entradas .bak del registro de perfiles y la papelera de lo borrado.
+       Rastro (siempre con la 1, aunque ya no queden perfiles que borrar), como SYSTEM: certificados de persona del almacen del equipo,
+       credenciales en cache de dominio y Entra, Windows Hello y biometria, indice de busqueda, temporales y volcados,
+       cola de impresion, archivos sin conexion, Wi-Fi guardadas, carpetas publicas, restos por SID, Windows.old, puntos
+       de restauracion y TRIM del espacio libre. Lo compartido se omite si se conserva el perfil de otra persona.
+       Deja un acta (Acta_*.txt) como evidencia para ISO/IEC 27001:2022, anexo A 7.14 y 8.10.
     2) Nombre: Enter = no cambiar. Sin guion conserva el prefijo actual: en AND-PcViejo, "JuanPerez" = AND-JuanPerez.
     3) Dominio: menu de Dominios.txt (al lado de este script o en ..\NodeDeploy_Run\PRO\, como en NodeDeploy; no va a
        git), "Otro" para escribirlo y 0 = sin dominio. Pide un usuario con permiso para unir equipos en el nuevo y, si
@@ -23,7 +28,7 @@
        dominio no se podria entrar). Con nombre nuevo y dominio a la vez, se hace en un solo paso (Add-Computer
        -NewName). Lo ultimo de todo, como en NodeDeploy.
     El nombre y el dominio se aplican al reiniciar (Pincha_pa_formatear.bat reinicia al terminar bien).
-    No toca grupos, apps ni ajustes del equipo.
+    No toca grupos, apps, la union al dominio, los certificados del equipo ni los registros de eventos.
 
     Por que no Sysprep: Microsoft no lo soporta en un Windows ya desplegado, saca el equipo del dominio, falla si se
     quitaron apps de la Store y, si falla, ese Windows ya no admite otro Sysprep.
@@ -34,6 +39,8 @@
       -Conservar a,b       nunca proponer estas cuentas o carpetas (nombre, DOMINIO\nombre o carpeta de C:\Users).
       -NuevoNombre <n>     nombre nuevo sin preguntarlo (mismas reglas).
       -Dominio <d>         dominio sin el menu (empresa.local, numero de Dominios.txt o "no"); las credenciales se piden.
+      -Tecnico, -Ticket    datos para el acta (sin -Tecnico se pregunta).
+      -ConservarWifi a,b   otras Wi-Fi guardadas que se quedan (las de Andersen y la conectada se quedan siempre).
       -StatePath <dir>     donde dejar copia del informe (el .bat pasa la carpeta informes\ de al lado).
     Salida: 0 = hecho y verificado (el .bat reinicia), 1 = parcial, 2 = no se puede, 4 = sin administrador,
     3 = pendiente de reinicio (un perfil seguia en uso: se borra solo al arrancar; el .bat reinicia),
@@ -49,6 +56,10 @@ param(
     [string]$NuevoNombre,
     [string]$Dominio,
     [string]$StatePath,
+    [string]$Tecnico,
+    [string]$Ticket,
+    [string[]]$ConservarWifi = @(),
+    [string]$Rastro,       # interno: encargo de la limpieza del rastro (lo lanza el propio script como SYSTEM)
     [string]$Pendientes,   # interno: SIDs que borra la tarea de arranque (la programa el propio script)
     [switch]$SinReinicio   # lo interpreta Pincha_pa_formatear.bat (aqui no hace nada)
 )
@@ -115,7 +126,7 @@ function Format-Size([double]$Bytes) {
 }
 function Save-ReportCopy {
     if (-not $StatePath) { return }
-    try { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null; Copy-Item $Script:LogFile $StatePath -Force -ErrorAction Stop; Write-UiNote "copia del informe en $StatePath" }
+    try { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null; Copy-Item $Script:LogFile $StatePath -Force -ErrorAction Stop; if ($Script:ActaFile) { Copy-Item $Script:ActaFile $StatePath -Force -ErrorAction Stop }; Write-UiNote "copia del informe en $StatePath" }
     catch { Write-UiNote "no se pudo dejar copia del informe en $StatePath (disco de solo lectura?)" }
 }
 #endregion
@@ -283,12 +294,394 @@ trap {
     continue
 }
 
+#region Rastro en el equipo (ISO/IEC 27001:2022, anexo A 7.14 y 8.10): lo que queda FUERA de los perfiles
+# Corre como SYSTEM (tarea NodeDeploy-Formateo-Rastro o la de arranque): solo SYSTEM lee las credenciales en cache y Hello.
+# Regla: lo que lleva SID se borra si ese SID ya no tiene perfil ni cuenta en el equipo; lo compartido (sin dueno
+# identificable) solo si no se conserva el perfil de nadie mas. Nunca: apps, union al dominio o a Entra, certificados del
+# equipo ni registros de eventos (son evidencia: control 8.15).
+$Script:SidRx = 'S-1-(?:5-21|12-1)-[\d-]*\d'
+function Get-InternalDrives {
+    # Letras de discos internos. El disco externo del tecnico sale como fijo (DriveType 3): se mira el bus.
+    $r = @()
+    try {
+        foreach ($p in @(Get-Partition -ErrorAction Stop | Where-Object { "$($_.DriveLetter)" -match '^[A-Z]$' })) {
+            $bus = "$((Get-Disk -Number $p.DiskNumber -ErrorAction Stop).BusType)"
+            if ($bus -notin 'USB', '1394', 'SD', 'MMC', 'iSCSI', 'File Backed Virtual') { $r += "$($p.DriveLetter):" }
+        }
+    } catch {}
+    if ($r -notcontains $env:SystemDrive) { $r += $env:SystemDrive }
+    return @($r | Sort-Object -Unique)
+}
+function Get-MachineCertificates {
+    # Certificados del almacen del EQUIPO y si son de una persona (los del almacen del usuario se van con su perfil)
+    foreach ($c in @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue)) {
+        $eku = @(); $san = ''
+        foreach ($x in $c.Extensions) {
+            if ($x.Oid.Value -eq '2.5.29.37') { $eku = @(([Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]$x).EnhancedKeyUsages | ForEach-Object { $_.Value }) }
+            elseif ($x.Oid.Value -eq '2.5.29.17') { $san = $x.Format($false) }
+        }
+        $why = ''
+        $isDevice = $c.Issuer -match 'MS-Organization|Microsoft Intune|SC_Online_Issuing' -or $c.Subject -match ('CN="?' + [regex]::Escape($env:COMPUTERNAME) + '(\.|\$|"|,|$)')
+        if (-not $isDevice) {
+            if ($c.Subject -match '(?i)(^|,\s*)(SN|SURNAME|G|GN|GIVENNAME|OID\.2\.5\.4\.4|OID\.2\.5\.4\.42)=') { $why = 'nombre y apellidos' }
+            elseif ($c.Subject -match '(?i)(IDC|PAS|PNO)[A-Z]{2}-|\b(\d{8}[A-Z]|[XYZ]\d{7}[A-Z])\b') { $why = 'documento de identidad' }
+            elseif ($c.Subject -match '(?i)(^|,\s*)E(MAIL)?=' -or $san -match '[^\s=:,]+@[^\s,]+') { $why = 'correo de una persona' }
+            elseif (@($eku | Where-Object { $_ -in '1.3.6.1.5.5.7.3.4', '1.3.6.1.4.1.311.20.2.2', '1.3.6.1.4.1.311.10.3.12' }).Count) { $why = 'uso personal (firma o correo)' }
+        }
+        [pscustomobject]@{ Thumbprint = $c.Thumbprint; Subject = $c.Subject; Issuer = $c.Issuer; NotAfter = $c.NotAfter; HasKey = $c.HasPrivateKey; Personal = [bool]$why; Why = $why }
+    }
+}
+function Get-WifiProfiles {
+    $dir = Join-Path $env:ProgramData 'Microsoft\Wlansvc\Profiles\Interfaces'
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter *.xml -Recurse -Force -ErrorAction SilentlyContinue)) {
+        try { $x = New-Object Xml.XmlDocument; $x.Load($f.FullName); $n = $x.WLANProfile.name; if ($n) { [pscustomobject]@{ Name = "$n"; File = $f.FullName } } } catch {}
+    }
+}
+function Get-WifiKeepReason([string]$Name, [string[]]$Connected = @(), [string[]]$Keep = @()) {
+    # '' = se borra. Las corporativas empiezan por Andersen (Andersen, Andersen-Invitados...)
+    if ($Name -match '^Andersen') { return 'red de Andersen' }
+    if ($Connected -contains $Name) { return 'conectada ahora' }
+    if ($Keep -contains $Name) { return '-ConservarWifi' }
+    return ''
+}
+function Get-BitLockerState([string]$Drive) {
+    try {
+        $v = Get-CimInstance -Namespace root\cimv2\Security\MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$Drive'" -ErrorAction Stop
+        if (-not $v) { return 'sin datos' }
+        if ($v.ProtectionStatus -eq 1) { return 'cifrado y protegido' }
+        $conv = (Invoke-CimMethod -InputObject $v -MethodName GetConversionStatus -ErrorAction Stop).ConversionStatus
+        if ($conv -eq 0) { return 'sin cifrar' } else { return 'cifrado sin proteccion activa o a medias' }
+    } catch { return 'sin datos' }
+}
+function Get-ExtraFolders {
+    # Datos fuera de los perfiles: no se borran (pueden ser de una app), se listan para que decida una persona
+    $std = 'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)', 'Program Files (Arm)', 'ProgramData', 'Users', 'PerfLogs', 'Recovery', 'System Volume Information', 'Documents and Settings', 'MSOCache', 'Intel', 'AMD', 'NVIDIA', 'Drivers', 'inetpub', 'OneDriveTemp', 'Config.Msi'
+    foreach ($d in Get-InternalDrives) {
+        Get-ChildItem -LiteralPath "$d\" -Force -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -notlike '$*' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $(if ($_.PSIsContainer) { $_.Name -notin $std } else { $_.Name -notmatch '^(pagefile|hiberfil|swapfile|DumpStack.*|bootmgr|BOOTNXT|bootTel.*)(\.\w+)*$' })
+        } | ForEach-Object { $_.FullName }
+    }
+}
+function Clear-FolderContent([string]$Path, [scriptblock]$Keep = { $false }) {
+    # Vacia una carpeta sin seguir enlaces. Devuelve cuantos elementos ha borrado y cuantos quedan (en uso)
+    $r = [pscustomobject]@{ Done = 0; Left = 0 }
+    if (-not (Test-Path -LiteralPath $Path) -or ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $r }
+    foreach ($i in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if (& $Keep $i) { continue }
+        if ($i.PSIsContainer) { $gone = Remove-FolderSafe $i.FullName }
+        else { Remove-Item -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue; $gone = -not (Test-Path -LiteralPath $i.FullName) }
+        if ($gone) { $r.Done++ } else { $r.Left++ }
+    }
+    return $r
+}
+function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), [string[]]$PendingSids = @(), [string[]]$KeepWifi = @(), [string]$ScriptDir = '', [string]$StepFile = '') {
+    # Estados: BORRADO, LIMPIO (no habia nada), AL REINICIAR, SE QUEDA, OMITIDO (se conserva a alguien), REVISAR, FALLO
+    $rows = New-Object System.Collections.Generic.List[object]
+    function Add-Row([string]$Area, [string]$Status, [string]$Detail) {
+        $rows.Add([pscustomobject]@{ Area = $Area; Status = $Status; Detail = $Detail })
+        Write-Log "Rastro | $Area | $Status | $Detail" $(if ($Status -eq 'FALLO') { 'ERROR' } elseif ($Status -eq 'REVISAR') { 'WARN' } else { 'INFO' })
+    }
+    function Invoke-Step([string]$Area, [scriptblock]$Do, [switch]$Shared) {
+        if ($StepFile) { try { Set-Content -LiteralPath $StepFile -Value $Area -Encoding ASCII -ErrorAction Stop } catch {} }
+        if ($Shared -and $kept.Count) { Add-Row $Area 'OMITIDO' "compartido con un perfil que se conserva: $($kept -join ', ')"; return }
+        try { & $Do } catch { Add-Row $Area 'FALLO' $_.Exception.Message }
+    }
+    function Add-Count([string]$Area, [int]$Done, [int]$Left, [string]$What) {
+        if ($Left) { Add-Row $Area 'FALLO' "$What`: $Done borrados, $Left sin borrar" }
+        elseif ($Done) { Add-Row $Area 'BORRADO' "$What`: $Done" }
+        else { Add-Row $Area 'LIMPIO' "$What`: no habia nada" }
+    }
+    $locals = @(Get-LocalUser -ErrorAction Stop)
+    $adminSid = "$(($locals | Where-Object { $_.SID.Value -match '-500$' } | Select-Object -First 1).SID.Value)"
+    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop)
+    $live = @($profiles.SID) + @($locals | ForEach-Object { $_.SID.Value }) + @($SessionSid) | Where-Object { $_ }
+    $kept = @($profiles | Where-Object { -not $_.Special -and $_.SID -match "^$($Script:SidRx)$" -and $_.SID -notin (@($adminSid, $SessionSid) + $PendingSids) } | ForEach-Object { $n = Get-AccountName $_.SID; if ($n) { $n } else { $_.SID } })
+    function Test-GoneSid([string]$Text) { $m = [regex]::Match($Text, $Script:SidRx); return ($m.Success -and $live -notcontains $m.Value) }
+    $internal = @(Get-InternalDrives)
+
+    Invoke-Step 'Certificados de persona en el equipo' -Shared {
+        $all = @(Get-MachineCertificates)
+        foreach ($c in @($all | Where-Object Personal)) {
+            $p = "Cert:\LocalMachine\My\$($c.Thumbprint)"
+            if ($c.HasKey) { Remove-Item -LiteralPath $p -DeleteKey -Force -ErrorAction Stop } else { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }
+            Add-Row 'Certificados de persona en el equipo' $(if (Test-Path -LiteralPath $p) { 'FALLO' } else { 'BORRADO' }) "$($c.Subject) | $($c.Thumbprint) | $($c.Why)"
+        }
+        if (-not @($all | Where-Object Personal).Count) { Add-Row 'Certificados de persona en el equipo' 'LIMPIO' 'no habia ninguno' }
+        foreach ($c in @($all | Where-Object { -not $_.Personal })) { Add-Row 'Certificados del equipo' 'SE QUEDA' "$($c.Subject) | emisor $($c.Issuer)" }
+    }
+    Invoke-Step 'Credenciales de dominio en cache' -Shared {
+        # NL$n se deja como la crea Windows vacia: mismo tamano, todo a cero menos el numero de version (bytes 40-43)
+        $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SECURITY\Cache', $true)
+        if (-not $k) { throw 'no se puede abrir HKLM\SECURITY\Cache' }
+        $n = 0; $left = 0
+        try {
+            foreach ($v in @($k.GetValueNames() | Where-Object { $_ -match '^NL\$\d+$' })) {
+                $b = [byte[]]$k.GetValue($v)
+                $empty = New-Object byte[] $b.Length
+                if ($b.Length -ge 44) { [Array]::Copy($b, 40, $empty, 40, 4) }
+                $want = [BitConverter]::ToString($empty)
+                if ([BitConverter]::ToString($b) -eq $want) { continue }
+                $k.SetValue($v, $empty, [Microsoft.Win32.RegistryValueKind]::Binary); $n++
+                if ([BitConverter]::ToString([byte[]]$k.GetValue($v)) -ne $want) { $left++ }
+            }
+        } finally { $k.Close() }
+        Add-Count 'Credenciales de dominio en cache' ($n - $left) $left 'entradas'
+    }
+    Invoke-Step 'Credenciales de Entra en cache' -Shared {
+        $done = 0; $left = 0
+        foreach ($s in 'AzureAD', 'MicrosoftAccount') { $r = Clear-FolderContent "$env:windir\System32\config\systemprofile\AppData\Local\Microsoft\Windows\CloudAPCache\$s"; $done += $r.Done; $left += $r.Left }
+        Add-Count 'Credenciales de Entra en cache' $done $left 'cuentas'
+    }
+    Invoke-Step 'Windows Hello (PIN y claves)' {
+        $ngc = "$env:windir\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc"
+        $done = 0; $left = 0
+        if (Test-Path -LiteralPath $ngc) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $ngc -Directory -Force -ErrorAction Stop)) {
+                $f = Join-Path $d.FullName '1.dat'
+                if (-not (Test-Path -LiteralPath $f)) { continue }
+                if (Test-GoneSid ([Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($f)))) {
+                    Stop-Service NgcCtnrSvc -Force -ErrorAction SilentlyContinue
+                    if (Remove-FolderSafe $d.FullName) { $done++ } else { $left++ }
+                }
+            }
+        }
+        Add-Count 'Windows Hello (PIN y claves)' $done $left 'contenedores'
+    }
+    Invoke-Step 'Huella y cara (biometria)' -Shared {
+        $svc = Get-Service WbioSrvc -ErrorAction SilentlyContinue
+        $was = $svc -and $svc.Status -eq 'Running'
+        $r = [pscustomobject]@{ Done = 0; Left = 0 }
+        try {
+            if ($was) { Stop-Service WbioSrvc -Force -ErrorAction Stop }
+            $r = Clear-FolderContent "$env:windir\System32\WinBioDatabase"
+        } finally { if ($was) { Start-Service WbioSrvc -ErrorAction SilentlyContinue } }
+        Add-Count 'Huella y cara (biometria)' $r.Done $r.Left 'bases de plantillas'
+    }
+    Invoke-Step 'Ultimo usuario e inicio automatico' {
+        $did = @()
+        $lu = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+        if (Test-GoneSid "$((Get-ItemProperty $lu -ErrorAction SilentlyContinue).LastLoggedOnUserSID)") {
+            foreach ($v in 'LastLoggedOnUser', 'LastLoggedOnSAMUser', 'LastLoggedOnDisplayName', 'LastLoggedOnUserSID', 'SelectedUserSID') { Remove-ItemProperty $lu -Name $v -Force -ErrorAction SilentlyContinue }
+            $did += 'ultimo usuario'
+        }
+        $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        $w = Get-ItemProperty $wl
+        if ($w.DefaultPassword) {
+            # Contrasena en claro: solo se respeta la de una cuenta local que sigue existiendo
+            $leaf = ("$($w.DefaultUserName)" -split '[\\@]' | Where-Object { $_ })
+            if (-not @($locals | Where-Object { $leaf -contains $_.Name }).Count) {
+                Remove-ItemProperty $wl -Name DefaultPassword -Force -ErrorAction Stop; Set-ItemProperty $wl -Name AutoAdminLogon -Value '0' -ErrorAction Stop
+                Remove-ItemProperty $wl -Name DefaultUserName -Force -ErrorAction SilentlyContinue
+                $did += 'inicio automatico con contrasena en claro'
+            }
+        }
+        if ($did.Count) { Add-Row 'Ultimo usuario e inicio automatico' 'BORRADO' ($did -join ', ') } else { Add-Row 'Ultimo usuario e inicio automatico' 'LIMPIO' 'no habia nada' }
+    }
+    Invoke-Step 'Registro del equipo por usuario' {
+        $done = 0; $left = 0
+        $cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+        $roots = @('HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings', 'HKLM:\SYSTEM\CurrentControlSet\Services\dam\State\UserSettings', "$cv\Group Policy", "$cv\Group Policy\State", "$cv\Group Policy\DataStore",
+            "$cv\AccountPicture\Users", 'HKLM:\SOFTWARE\Microsoft\IdentityStore\Cache', 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileGuid')
+        $roots += @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\IdentityStore\LogonCache' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.PSPath)\Sid2Name"; "$($_.PSPath)\Name2Sid" })
+        foreach ($k in @($roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -ErrorAction SilentlyContinue })) {
+            $hit = Test-GoneSid $k.PSChildName
+            if (-not $hit) { foreach ($v in $k.GetValueNames()) { $x = $k.GetValue($v); if ($x -is [string] -and $x -match "^$($Script:SidRx)$" -and (Test-GoneSid $x)) { $hit = $true; break } } }
+            if (-not $hit) { continue }
+            Remove-Item $k.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $k.PSPath) { $left++ } else { $done++ }
+        }
+        Add-Count 'Registro del equipo por usuario' $done $left 'claves'
+    }
+    Invoke-Step 'Carpetas del equipo por usuario' {
+        $done = 0; $left = 0
+        $roots = @("$env:ProgramData\Microsoft\GroupPolicy\Users", "$env:windir\System32\GroupPolicyUsers", "$env:SystemDrive\Users\Public\AccountPictures")
+        $roots += @(Get-ChildItem -LiteralPath "$env:ProgramData\Packages" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        foreach ($d in $internal) { $roots += "$d\`$Recycle.Bin", "$d\OneDriveTemp" }
+        foreach ($r in $roots) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $r -Directory -Force -ErrorAction SilentlyContinue | Where-Object { Test-GoneSid $_.Name })) { if (Remove-FolderSafe $d.FullName) { $done++ } else { $left++ } }
+        }
+        Add-Count 'Carpetas del equipo por usuario' $done $left 'papelera, fotos, directivas y datos de apps'
+    }
+    Invoke-Step 'Tareas programadas del usuario' {
+        $done = 0; $left = 0
+        foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) {
+            if ($t.TaskName -like 'NodeDeploy-Formateo-*') { continue }
+            $uid = "$($t.Principal.UserId)"; $hit = Test-GoneSid $t.TaskName
+            if (-not $hit -and $uid -and $DeletedSids.Count -and $uid -notin 'SYSTEM', 'LOCAL SERVICE', 'NETWORK SERVICE') {
+                if ($uid -notmatch '^S-1-') { try { $uid = (New-Object Security.Principal.NTAccount $uid).Translate([Security.Principal.SecurityIdentifier]).Value } catch {} }
+                $hit = $DeletedSids -contains $uid
+            }
+            if (-not $hit) { continue }
+            try { Unregister-ScheduledTask -InputObject $t -Confirm:$false -ErrorAction Stop; $done++ } catch { $left++ }
+        }
+        Add-Count 'Tareas programadas del usuario' $done $left 'tareas'
+    }
+    Invoke-Step 'Indice de busqueda' {
+        # Guarda texto de los documentos y correos de todos. Windows lo rehace solo con lo que quede
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows Search'
+        $data = "$((Get-ItemProperty $key -ErrorAction SilentlyContinue).DataDirectory)"
+        if (-not $data) { $data = "$env:ProgramData\Microsoft\Search\Data\" }
+        $dir = Join-Path ([Environment]::ExpandEnvironmentVariables($data)) 'Applications\Windows'
+        $svc = Get-Service WSearch -ErrorAction SilentlyContinue
+        if (-not $svc -and -not (Test-Path -LiteralPath $dir)) { Add-Row 'Indice de busqueda' 'LIMPIO' 'sin servicio de busqueda'; return }
+        $cfg = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WSearch' -ErrorAction SilentlyContinue
+        $mode = if ($cfg.Start -eq 4) { 'disabled' } elseif ($cfg.Start -eq 3) { 'demand' } elseif ($cfg.DelayedAutostart -eq 1) { 'delayed-auto' } else { 'auto' }
+        $r = $null
+        try {
+            if ($svc) { & sc.exe config WSearch start= disabled | Out-Null; Stop-Service WSearch -Force -ErrorAction Stop }
+            for ($i = 0; $i -lt 5; $i++) { $r = Clear-FolderContent $dir; if (-not $r.Left) { break }; Start-Sleep -Seconds 2 }
+            if (Test-Path $key) { Set-ItemProperty $key -Name SetupCompletedSuccessfully -Value 0 -Type DWord -ErrorAction Stop }
+        } finally { if ($svc) { & sc.exe config WSearch start= $mode | Out-Null; if ($mode -ne 'disabled') { Start-Service WSearch -ErrorAction SilentlyContinue } } }
+        if ($r.Left) { Add-Row 'Indice de busqueda' 'FALLO' "$($r.Left) elementos sin borrar en $dir" } else { Add-Row 'Indice de busqueda' 'BORRADO' 'Windows lo rehace solo' }
+    }
+    Invoke-Step 'Temporales, volcados y cache del sistema' {
+        $done = 0; $busy = 0
+        $sp = "$env:windir\System32\config\systemprofile"; $svcs = "$env:windir\ServiceProfiles"
+        $dirs = @("$env:windir\Temp", "$env:windir\Prefetch", "$env:windir\Minidump", "$env:windir\LiveKernelReports")
+        $dirs += 'ReportArchive', 'ReportQueue', 'Temp' | ForEach-Object { "$env:ProgramData\Microsoft\Windows\WER\$_" }
+        foreach ($p in $sp, "$svcs\LocalService", "$svcs\NetworkService") { $dirs += 'Temp', 'CrashDumps', 'Microsoft\Windows\INetCache' | ForEach-Object { "$p\AppData\Local\$_" } }
+        foreach ($d in $dirs) { $r = Clear-FolderContent $d; $done += $r.Done; $busy += $r.Left }
+        $dmp = "$env:windir\MEMORY.DMP"
+        if (Test-Path -LiteralPath $dmp) { Remove-Item -LiteralPath $dmp -Force -ErrorAction Stop; $done++ }
+        # Lo que queda lo tiene abierto un servicio (antivirus, Windows): las sesiones de los usuarios ya estan cerradas
+        Add-Row 'Temporales, volcados y cache del sistema' $(if ($done) { 'BORRADO' } else { 'LIMPIO' }) "$done elementos$(if ($busy) { "; $busy en uso por servicios de Windows, se quedan" })"
+    }
+    Invoke-Step 'Documentos en la cola de impresion' {
+        $dir = "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers' -ErrorAction SilentlyContinue).DefaultSpoolDirectory)"
+        if (-not $dir) { $dir = "$env:windir\System32\spool\PRINTERS" }
+        $svc = Get-Service Spooler -ErrorAction SilentlyContinue; $was = $svc -and $svc.Status -eq 'Running'
+        $r = [pscustomobject]@{ Done = 0; Left = 0 }
+        try { if ($was) { Stop-Service Spooler -Force -ErrorAction Stop }; $r = Clear-FolderContent $dir { param($i) $i.Extension -notin '.spl', '.shd', '.tmp' } }
+        finally { if ($was) { Start-Service Spooler -ErrorAction SilentlyContinue } }
+        Add-Count 'Documentos en la cola de impresion' $r.Done $r.Left 'ficheros'
+    }
+    Invoke-Step 'Archivos sin conexion' -Shared {
+        $ns = "$env:windir\CSC\v2.0.6\namespace"
+        if (@(Get-ChildItem -LiteralPath $ns -Force -ErrorAction SilentlyContinue).Count) {
+            # Metodo de Microsoft: FormatDatabase = 1 y Windows vacia la cache al arrancar
+            $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\CSC\Parameters'
+            if (-not (Test-Path $k)) { New-Item $k -Force -ErrorAction Stop | Out-Null }
+            Set-ItemProperty $k -Name FormatDatabase -Value 1 -Type DWord -ErrorAction Stop
+            Add-Row 'Archivos sin conexion' 'AL REINICIAR' 'copias locales de carpetas de red: Windows las vacia al arrancar'
+        } else { Add-Row 'Archivos sin conexion' 'LIMPIO' 'no habia nada' }
+    }
+    Invoke-Step 'Redes Wi-Fi guardadas' -Shared {
+        # Se quedan las de Andersen y la conectada (hace falta para el dominio). Las que pone una directiva van aparte y no se tocan
+        $wifi = @(Get-WifiProfiles)
+        if (-not $wifi.Count) { Add-Row 'Redes Wi-Fi guardadas' 'LIMPIO' 'no habia ninguna'; return }
+        $now = @(& netsh.exe wlan show interfaces 2>$null | ForEach-Object { if ($_ -match '^\s*(SSID|Profile|Perfil)\s*:\s*(.+?)\s*$') { $matches[2] } })
+        foreach ($w in $wifi) {
+            $why = Get-WifiKeepReason $w.Name $now $KeepWifi
+            if ($why) { Add-Row 'Redes Wi-Fi guardadas' 'SE QUEDA' "$($w.Name) ($why)"; continue }
+            & netsh.exe wlan delete profile "name=$($w.Name)" 2>&1 | Out-Null
+            Add-Row 'Redes Wi-Fi guardadas' $(if (Test-Path -LiteralPath $w.File) { 'FALLO' } else { 'BORRADO' }) $w.Name
+        }
+    }
+    Invoke-Step 'Carpetas publicas' -Shared {
+        # Documentos publicos: se respeta la carpeta de una app instalada (p. ej. Wondershare)
+        $apps = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | ForEach-Object { "$($_.DisplayName) $($_.Publisher)" })
+        $done = 0; $left = 0; $stay = New-Object System.Collections.Generic.List[string]
+        $pubKeep = {
+            param($i)
+            if ($i.Name -eq 'desktop.ini' -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+            if ($ScriptDir -and "$ScriptDir\".StartsWith("$($i.FullName)\", [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            if ($i.PSIsContainer -and $i.Name.Length -ge 4 -and @($apps | Where-Object { $_.IndexOf($i.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) { $stay.Add($i.FullName); return $true }
+            return $false
+        }
+        foreach ($n in 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos') { $r = Clear-FolderContent "$env:SystemDrive\Users\Public\$n" $pubKeep; $done += $r.Done; $left += $r.Left }
+        $r = Clear-FolderContent "$env:SystemDrive\Users\Public\Desktop" { param($i) (& $pubKeep $i) -or $i.Extension -in '.lnk', '.url' }; $done += $r.Done; $left += $r.Left
+        Add-Count 'Carpetas publicas' $done $left 'elementos'
+        foreach ($s in $stay) { Add-Row 'Carpetas publicas' 'SE QUEDA' "$s (de una app instalada)" }
+    }
+    Invoke-Step 'Windows anterior' {
+        $o = "$env:SystemDrive\Windows.old\Users"
+        if (-not (Test-Path -LiteralPath $o)) { Add-Row 'Windows anterior' 'LIMPIO' 'no hay Windows.old' }
+        elseif (Remove-FolderSafe $o) { Add-Row 'Windows anterior' 'BORRADO' $o } else { Add-Row 'Windows anterior' 'FALLO' "quedan ficheros en $o" }
+    }
+    Invoke-Step 'Puntos de restauracion y copias de volumen' {
+        $sh = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop); $why = ''
+        foreach ($s in $sh) { try { Remove-CimInstance -InputObject $s -ErrorAction Stop } catch { $why = $_.Exception.Message } }
+        $left = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $sh.ID -contains $_.ID }).Count
+        if ($left) { Add-Row 'Puntos de restauracion y copias de volumen' 'FALLO' "quedan $left con ficheros de los usuarios (puede bloquearlo el antivirus): $why" }
+        else { Add-Count 'Puntos de restauracion y copias de volumen' $sh.Count 0 'copias' }
+    }
+    Invoke-Step 'Datos fuera de los perfiles' {
+        $x = @(Get-ExtraFolders)
+        if ($x.Count) { Add-Row 'Datos fuera de los perfiles' 'REVISAR' "no se borran solos, mira si son del usuario: $($x -join '; ')" } else { Add-Row 'Datos fuera de los perfiles' 'LIMPIO' 'nada fuera de lo normal' }
+    }
+    # Lo ultimo: que lo borrado no se pueda recuperar del disco
+    foreach ($d in $internal) {
+        Invoke-Step "Espacio libre de $d" {
+            $media = ''
+            try { $num = (Get-Partition -DriveLetter $d[0] -ErrorAction Stop).DiskNumber; $media = "$((Get-PhysicalDisk -ErrorAction Stop | Where-Object { "$($_.DeviceId)" -eq "$num" } | Select-Object -First 1).MediaType)" } catch {}
+            $off = @(& fsutil.exe behavior query DisableDeleteNotify 2>$null | Where-Object { $_ -match 'NTFS.*=\s*1' }).Count
+            if ($media -eq 'HDD') { Add-Row "Espacio libre de $d" 'REVISAR' "disco mecanico: lo borrado se puede recuperar. Sobrescribir (horas): cipher /w:$d\"; return }
+            if ($off) { Add-Row "Espacio libre de $d" 'REVISAR' 'TRIM desactivado en Windows: fsutil behavior set DisableDeleteNotify 0 y repetir'; return }
+            # Sin TRIM no queda nada a la vista, pero lo borrado podria recuperarse con herramientas: decide una persona
+            try { Optimize-Volume -DriveLetter $d[0] -ReTrim -ErrorAction Stop }
+            catch { Add-Row "Espacio libre de $d" 'REVISAR' "el disco no admite TRIM ($(("$($_.Exception.Message)" -split "`r?`n")[0])). Sobrescribir (horas): cipher /w:$d\"; return }
+            Add-Row "Espacio libre de $d" $(if ($media -eq 'SSD') { 'BORRADO' } else { 'REVISAR' }) "TRIM enviado a todo el espacio libre (disco $(if ($media) { $media } else { 'de tipo desconocido' }))"
+        }
+        Invoke-Step "BitLocker en $d" {
+            $b = Get-BitLockerState $d
+            Add-Row "BitLocker en $d" $(if ($b -eq 'cifrado y protegido') { 'SE QUEDA' } else { 'REVISAR' }) $b
+        }
+    }
+    return $rows.ToArray()
+}
+function Write-Acta($Rows, [string[]]$Deleted, [string]$Tecnico, [string]$Ticket, [string]$Moment, [string[]]$Waiting = @(), [string[]]$Failed = @()) {
+    # Evidencia para la auditoria: que equipo, quien, cuando, que se borro, como se comprobo y que queda pendiente
+    $Rows = @($Rows)
+    $file = Join-Path $logDir "Acta_$($env:COMPUTERNAME)_$stamp.txt"
+    $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue; $sys = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $disks = @(try { Get-PhysicalDisk -ErrorAction Stop | Where-Object { "$($_.BusType)" -ne 'USB' } | ForEach-Object { "$($_.FriendlyName) | $($_.MediaType) | serie $("$($_.SerialNumber)".Trim())" } } catch {})
+    $bad = @($Rows | Where-Object Status -eq 'FALLO'); $rev = @($Rows | Where-Object Status -eq 'REVISAR'); $omi = @($Rows | Where-Object Status -eq 'OMITIDO')
+    $verdict = if ($bad.Count + $Failed.Count) { "INCOMPLETO: $($bad.Count + $Failed.Count) fallo(s)" } elseif ($Waiting.Count) { 'PENDIENTE DE REINICIO: falta borrar lo que estaba en uso (acta aparte al arrancar)' } elseif ($omi.Count) { 'PARCIAL: se conserva el perfil de otra persona' } elseif ($rev.Count) { "COMPLETO, con $($rev.Count) punto(s) que revisar a mano" } else { 'COMPLETO' }
+    $or = { param($v) if ($v) { $v } else { '(sin indicar)' } }
+    $l = New-Object System.Collections.Generic.List[string]
+    $l.Add('ACTA DE BORRADO PARA REUTILIZAR UN EQUIPO')
+    $l.Add('Evidencia para ISO/IEC 27001:2022, anexo A 7.14 (reutilizacion segura de equipos) y 8.10 (eliminacion de informacion)')
+    $l.Add(''); $l.Add("Resultado   $verdict"); $l.Add("Fecha       $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') ($Moment)")
+    $l.Add("Tecnico     $(& $or $Tecnico)"); $l.Add("Ticket      $(& $or $Ticket)")
+    $l.Add("Equipo      $env:COMPUTERNAME | $($sys.Manufacturer) $($sys.Model) | serie $("$($bios.SerialNumber)".Trim())")
+    foreach ($d in $disks) { $l.Add("Disco       $d") }
+    $l.Add(''); $l.Add('CUENTAS Y PERFILES BORRADOS')
+    if ($Deleted.Count) { foreach ($d in $Deleted) { $l.Add("  - $d") } } else { $l.Add('  (ninguno en esta pasada)') }
+    foreach ($w in $Waiting) { $l.Add("  ! $w (en uso: se borra al reiniciar)") }
+    foreach ($w in $Failed) { $l.Add("  x $w (NO se pudo borrar entero)") }
+    $l.Add(''); $l.Add('RASTRO EN EL EQUIPO')
+    foreach ($r in $Rows) { $l.Add(('  {0,-13} {1} | {2}' -f "[$($r.Status)]", $r.Area, $r.Detail)) }
+    $l.Add(''); $l.Add('SE CONSERVA A PROPOSITO')
+    $l.Add('  Windows, apps, union al dominio o a Entra, certificados del equipo y registros de eventos (evidencia, control 8.15).')
+    $l.Add(''); $l.Add('PENDIENTE FUERA DEL EQUIPO (a mano)')
+    $l.Add('  - Cambiar el usuario principal del dispositivo en Intune.')
+    $l.Add('  - Rotar la clave de recuperacion de BitLocker: el usuario anterior pudo verla.')
+    $l.Add('  - Revocar los certificados de la persona, si los emitio la empresa.')
+    $l.Add('  - Archivar esta acta fuera del equipo.')
+    Set-Content -LiteralPath $file -Value $l -Encoding UTF8 -ErrorAction Stop
+    Write-Log "Acta: $file | $verdict | SHA-256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)"
+    return [pscustomobject]@{ File = $file; Verdict = $verdict; Fails = $bad.Count }
+}
+# Modo -Rastro: lo lanza Invoke-TraceAsSystem en una tarea de SYSTEM; el encargo y el resultado van en la carpeta de informes
+if ($Rastro) {
+    $job = Get-Content -LiteralPath $Rastro -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Script:LogFile = $job.LogFile
+    try {
+        $rows = @(Invoke-TraceCleanup -SessionSid $job.SessionSid -DeletedSids @($job.DeletedSids) -PendingSids @($job.PendingSids) -KeepWifi @($job.KeepWifi) -ScriptDir $job.ScriptDir -StepFile "$Rastro.paso")
+    } catch { $rows = @([pscustomobject]@{ Area = 'Limpieza del rastro'; Status = 'FALLO'; Detail = $_.Exception.Message }) }
+    [pscustomobject]@{ Rows = $rows } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$Rastro.tmp" -Encoding UTF8
+    Move-Item -LiteralPath "$Rastro.tmp" -Destination "$Rastro.hecho" -Force
+    exit 0
+}
+#endregion
+
 #region Modo de arranque (-Pendientes): lo lanza la tarea NodeDeploy-Formateo-Pendientes como SYSTEM, antes de que nadie
 #        inicie sesion, para los perfiles que seguian en uso. Sin preguntas; informe propio en la carpeta de informes.
 if ($Pendientes) {
     $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     Write-Log "Formateo.ps1 (arranque) | equipo $env:COMPUTERNAME | usuario $env:USERNAME | pendientes: $Pendientes"
-    $left = 0
+    $left = 0; $bootDone = @(); $bootFail = @()
     foreach ($sid in @($Pendientes -split '[,;\s]+' | Where-Object { $_ -match '^S-1-[\d-]+$' })) {
         $prof = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue | Where-Object { $_.SID -eq $sid } | Select-Object -First 1
         $path = if ($prof) { $prof.LocalPath } else { (Get-ItemProperty (Join-Path $plKey $sid) -ErrorAction SilentlyContinue).ProfileImagePath }
@@ -304,9 +697,14 @@ if ($Pendientes) {
         if (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue) { $still += 'sigue el perfil' }
         if ($path -and (Test-Path -LiteralPath $path)) { $still += "queda la carpeta $path" }
         if (Get-LocalUser -SID $sid -ErrorAction Ignore) { $still += 'sigue la cuenta local' }
-        if ($res.Status -eq 'ok' -and -not $still.Count) { Write-Log "$($name): borrado$(if ($path) { " ($path)" } else { ' (ya no tenia perfil)' })" 'OK' }
-        else { $left++; Write-Log "$($name): no se pudo borrar ($($res.Status) $($still -join ', '))" 'ERROR' }
+        if ($res.Status -eq 'ok' -and -not $still.Count) { Write-Log "$($name): borrado$(if ($path) { " ($path)" } else { ' (ya no tenia perfil)' })" 'OK'; $bootDone += "$name | $sid | $path" }
+        else { $left++; $bootFail += "$name | $sid | $path"; Write-Log "$($name): no se pudo borrar ($($res.Status) $($still -join ', '))" 'ERROR' }
     }
+    # El rastro de estos usuarios: en la pasada anterior su perfil aun existia. Si algo falla queda en el acta, sin reintentos
+    try {
+        $acta = Write-Acta (Invoke-TraceCleanup -SessionSid '' -DeletedSids @($Pendientes -split '[,;\s]+')) $bootDone '' '' 'al arrancar, continuacion del acta anterior' @() $bootFail
+        Write-Log "Rastro: $($acta.Verdict)" $(if ($acta.Fails) { 'WARN' } else { 'OK' })
+    } catch { Write-Log "Rastro: $($_.Exception.Message)" 'ERROR' }
     if (-not $left) {
         Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "RESULTADO: OK. Perfiles pendientes borrados; tarea $($Script:PendingTaskName) quitada." 'OK'
@@ -332,17 +730,23 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { Say 'Hace falta ejecutarlo como administrador (Pincha_pa_formatear.bat lo pide solo).' 'ERROR'; exit 4 }
 
 # ACL de carpeta solo para administradores: SYSTEM y Administradores control total, Usuarios lectura, sin herencia
-function New-AdminOnlyAcl {
+function New-AdminOnlyAcl([switch]$NoUsers) {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
     $acl.SetAccessRuleProtection($true, $false)
     $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     foreach ($pair in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+        if ($NoUsers -and $pair[0] -eq 'S-1-5-32-545') { continue }
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]$pair[0],
             [Security.AccessControl.FileSystemRights]$pair[1], $inh, [Security.AccessControl.PropagationFlags]::None,
             [Security.AccessControl.AccessControlType]::Allow))
     }
     return $acl
+}
+
+# Los informes y actas llevan nombres de los usuarios anteriores: el usuario nuevo no puede leerlos
+if ($logDir -ne $env:TEMP -and -not ((Get-Item -LiteralPath $logDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    try { Set-Acl -LiteralPath $logDir -AclObject (New-AdminOnlyAcl -NoUsers) -ErrorAction Stop } catch { Write-Log "No se pudo proteger $($logDir): $($_.Exception.Message)" 'WARN' }
 }
 
 $me       = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -390,6 +794,56 @@ function New-ProtectedTaskCopy {
         if ($why) { throw "copia no protegida: $why" }
     }
     return $copy
+}
+# Lanza Invoke-TraceCleanup como SYSTEM (tarea de un solo uso con la copia protegida) y devuelve sus filas
+function Invoke-TraceAsSystem([string[]]$DeletedSids, [string[]]$PendingSids) {
+    $task = 'NodeDeploy-Formateo-Rastro'
+    $job = Join-Path $logDir "rastro_$stamp.json"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $tick = 0
+    try {
+        $copy = New-ProtectedTaskCopy
+        [pscustomobject]@{ SessionSid = $mySid; DeletedSids = @($DeletedSids); PendingSids = @($PendingSids); LogFile = $Script:LogFile; ScriptDir = $PSScriptRoot
+            KeepWifi = @($ConservarWifi | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } | ConvertTo-Json | Set-Content -LiteralPath $job -Encoding UTF8 -ErrorAction Stop
+        $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Rastro "{1}"' -f $copy, $job)
+        $pri = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+        Register-ScheduledTask -TaskName $task -TaskPath '\' -Action $act -Principal $pri -Settings $set -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction Stop
+        while (-not (Test-Path -LiteralPath "$job.hecho")) {
+            if ($sw.Elapsed.TotalMinutes -gt 60) { throw 'no termino en 60 minutos' }
+            if ($sw.Elapsed.TotalSeconds -gt 20 -and $tick % 20 -eq 0 -and "$((Get-ScheduledTask -TaskPath '\' -TaskName $task).State)" -ne 'Running') {
+                Start-Sleep -Seconds 2
+                if (-not (Test-Path -LiteralPath "$job.hecho")) { throw "la tarea termino sin resultado (codigo $((Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task).LastTaskResult))" }
+            }
+            if ($Script:CanAnimate) {
+                $txt = "$(Get-Content -LiteralPath "$job.paso" -ErrorAction SilentlyContinue | Select-Object -First 1)"
+                $line = "  $($Script:Spin[$tick % 4]) $txt"; $w = Get-LineWidth; if ($line.Length -gt $w) { $line = $line.Substring(0, $w) }
+                Write-Host ("`r" + $line.PadRight($w)) -NoNewline -ForegroundColor DarkGray
+            }
+            $tick++; Start-Sleep -Milliseconds 250
+        }
+        return @((Get-Content -LiteralPath "$job.hecho" -Raw -Encoding UTF8 | ConvertFrom-Json).Rows)
+    } catch {
+        return @([pscustomobject]@{ Area = 'Limpieza del rastro'; Status = 'FALLO'; Detail = $_.Exception.Message })
+    } finally {
+        Clear-ProgressLine
+        Write-Log "Limpieza del rastro: $([int]$sw.Elapsed.TotalSeconds) s"
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+        foreach ($f in $job, "$job.paso", "$job.tmp", "$job.hecho") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
+}
+function Show-TracePreview {
+    Write-UiRule 'rastro en el equipo'
+    Write-Log '== RASTRO (antes) =='
+    $certs = @(Get-MachineCertificates)
+    foreach ($c in @($certs | Where-Object Personal)) { Say "certificado de persona, se borra: $($c.Subject) ($($c.Why))" 'WARN' }
+    Say "certificados del equipo que se quedan: $(@($certs | Where-Object { -not $_.Personal }).Count)"
+    $w = @(Get-WifiProfiles | ForEach-Object { $_.Name } | Where-Object { -not (Get-WifiKeepReason $_) } | Sort-Object -Unique)
+    if ($w.Count) { Say "Wi-Fi guardadas (sin contar las de Andersen), se borran menos la conectada: $($w -join ', ')" }
+    $x = @(Get-ExtraFolders)
+    if ($x.Count) { Say "fuera de los perfiles, NO se borra (mira si es del usuario): $($x -join '; ')" 'WARN' }
+    foreach ($d in Get-InternalDrives) { $b = Get-BitLockerState $d; Say "BitLocker en $d $b" $(if ($b -eq 'cifrado y protegido') { 'INFO' } else { 'WARN' }) }
+    Say 'ademas: credenciales en cache, Windows Hello y biometria, indice, temporales, cola de impresion, puntos de restauracion y TRIM'
 }
 function Test-ProfileExists([string]$Sid) {
     [bool](Get-CimInstance Win32_UserProfile -Filter "SID='$Sid'" -ErrorAction SilentlyContinue) -or
@@ -540,6 +994,7 @@ if ($Simular) {
     Write-Host ''
     Write-UiNote 'localizando cuentas y perfiles...'
     Show-Accounts (Find-Accounts)
+    Show-TracePreview
     $dl = @(Get-DomainList)
     Write-Host ''
     Write-UiOk 'nombre del equipo' $env:COMPUTERNAME
@@ -559,7 +1014,7 @@ if ($Si) {
 } else {
     if ([Console]::IsInputRedirected) { Say "Sin consola para preguntar y sin -Si: no se cambia nada.$(Get-StateNote)" 'WARN'; exit 5 }
     Write-UiRule 'que hago'
-    Write-UiOption '1' 'borrar cuentas y perfiles de usuarios anteriores'
+    Write-UiOption '1' 'borrar cuentas y perfiles de usuarios anteriores' 'y su rastro: cache, certificados, credenciales'
     Write-UiOption '2' 'cambiar el nombre del equipo' "(ahora $env:COMPUTERNAME)"
     Write-UiOption '3' 'cambiar de dominio' "(ahora $(if ($curDomain) { $curDomain } else { 'sin dominio' }))"
     Write-UiOption '0' 'salir'
@@ -578,6 +1033,7 @@ Write-Log "Acciones: $($acts -join ',')"
 
 # 1a) Cuentas y perfiles
 $toDelete = @()
+$items = @()
 $opt = ''
 if ($acts -contains 1) {
     Write-Host ''
@@ -585,7 +1041,7 @@ if ($acts -contains 1) {
     $found = Find-Accounts
     Show-Accounts $found
     if ($Script:TrustBroken) { Say 'El equipo ha perdido la relacion de confianza con el dominio (no resuelve algunas cuentas de dominio). Se puede borrar igual; para arreglarla: opcion 3 (volver a unirlo) o Test-ComputerSecureChannel -Repair -Credential DOMINIO\usuario.' 'WARN' }
-    $items = $found.Items
+    $items = @($found.Items)
     if ($items.Count) {
         if ($Si) {
             $chosen = @(0..($items.Count - 1))
@@ -693,12 +1149,18 @@ foreach ($d in $toDelete) {
 }
 if ($acts -contains 1 -and -not $toDelete.Count) { Write-UiNote 'no se borra ninguna cuenta ni perfil' }
 if ($toDelete.Count) { Write-UiOk 'se libera aprox.' (Format-Size $totalBytes) }
+# La 1 es todo en uno: sin nada que borrar en la lista tambien limpia el rastro (no si se ha elegido no borrar nada)
+$doTrace = [bool]$toDelete.Count -or ($acts -contains 1 -and -not @($items).Count)
+if ($doTrace) {
+    Show-TracePreview
+    if (-not $Tecnico -and -not $Si) { $Tecnico = Read-UiText 'tecnico que lo hace, para el acta (Enter = en blanco)' }
+}
 if ($newName) { Write-UiOk 'nombre del equipo' "$env:COMPUTERNAME -> $newName (al reiniciar)"; Write-Log "Renombrar: $env:COMPUTERNAME -> $newName" }
 if ($targetDomain) {
     $dTxt = if ($targetDomain -eq 'no') { "$curDomain -> sin dominio (WORKGROUP)" } elseif ($curDomain) { "$curDomain -> $targetDomain" } else { "sin dominio -> $targetDomain" }
     Write-UiOk 'dominio' "$dTxt (al reiniciar)"; Write-Log "Dominio: $dTxt | usuario $(if ($joinCred) { $joinCred.UserName }) | saca $(if ($unjoinCred) { $unjoinCred.UserName })"
 }
-if (-not $toDelete.Count -and -not $newName -and -not $targetDomain) {
+if (-not $toDelete.Count -and -not $doTrace -and -not $newName -and -not $targetDomain) {
     Write-Host ''
     if ($Script:Unhandled) { Say "RESULTADO: FALLO. Hubo $($Script:Unhandled) error(es) no previsto(s): mira el informe." 'ERROR'; Say "Informe: $Script:LogFile"; Save-ReportCopy; exit 1 }
     if ($ownTask -and $acts -contains 1 -and -not $Simular) {
@@ -715,9 +1177,9 @@ if (-not $toDelete.Count -and -not $newName -and -not $targetDomain) {
 }
 
 # Confirmacion: no hace falta con "1 = todo" solo; con eleccion a mano o cambio de dominio, SI escrito
-if (-not $Si -and (($opt -eq '2' -and $toDelete.Count) -or $targetDomain)) {
+if (-not $Si -and (($opt -eq '2' -and $toDelete.Count) -or ($doTrace -and -not $toDelete.Count) -or $targetDomain)) {
     Write-Host ''
-    if ($toDelete.Count) { Write-Host '  Lo borrado no se puede recuperar.' -ForegroundColor Red }
+    if ($doTrace) { Write-Host '  Lo borrado no se puede recuperar.' -ForegroundColor Red }
     if ((Read-UiText 'escribe SI para aplicar lo de arriba (otra cosa cancela)') -cne 'SI') { Say "Cancelado: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
 }
 Write-Log 'Confirmado'
@@ -819,6 +1281,34 @@ if ($delSids.Count) {
     }
 }
 
+# 3d-ter) Rastro fuera de los perfiles y acta. Antes del dominio y de programar lo pendiente (que reutiliza la copia)
+$traceRows = @(); $acta = $null
+if ($doTrace) {
+    Write-UiRule 'rastro en el equipo'
+    $goneSids = @($delSids | Where-Object { $skipped -notcontains $_ })
+    $traceRows = @(Invoke-TraceAsSystem $goneSids (@($skipped) + @($ownPending)))
+    foreach ($r in $traceRows) {
+        $t = "$($r.Area): $($r.Detail)"
+        switch ($r.Status) {
+            'FALLO'   { Write-Host "  x $t" -ForegroundColor Red }
+            'REVISAR' { Write-UiWarn $t }
+            'OMITIDO' { Write-UiWarn $t }
+            'BORRADO' { Write-Host "  + $t" -ForegroundColor Green }
+            default   { Write-UiNote "$t$(if ($r.Status -eq 'AL REINICIAR') { ' (al reiniciar)' })" }
+        }
+    }
+    $lineOf = { "$($_.Label) | $($_.Kind) | $($_.Sid) | $($_.Path)" }
+    $okDel = @($toDelete | Where-Object { -not ($_.Sid -and $skipped -contains $_.Sid) -and $errors -notcontains $_.Label } | ForEach-Object $lineOf)
+    try {
+        $acta = Write-Acta $traceRows $okDel $Tecnico $Ticket 'con la sesion del tecnico' @($toDelete | Where-Object { $_.Sid -and $skipped -contains $_.Sid } | ForEach-Object $lineOf) @($errors)
+        $Script:ActaFile = $acta.File
+    } catch { $Script:Unhandled++; Say "No se pudo escribir el acta: $($_.Exception.Message)" 'ERROR' }
+    # La copia protegida solo se queda si la usa la tarea de arranque
+    if (-not $skipped.Count -and -not $ownPending.Count) {
+        $cp = Join-Path $Script:TaskCopyDir 'Formateo.ps1'
+        if ($PSCommandPath -ne $cp) { Remove-Item -LiteralPath $cp -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 # 3d-bis) Perfiles que siguen en uso: se borran solos al reiniciar, antes de que nadie inicie sesion. Tarea de arranque
 #         como SYSTEM con una copia protegida de este script; al terminar bien se borran la tarea y la copia.
@@ -906,10 +1396,11 @@ if ($acts -contains 1) {
     Write-UiOk 'borrado' "$($toDelete.Count - $skipped.Count - $errors.Count) de $($toDelete.Count)"
     Write-UiOk 'espacio liberado' (Format-Size ([Math]::Max(0.0, $freeAfter - $freeBefore)))
 }
+if ($acta) { Write-UiOk 'rastro' $acta.Verdict; Write-UiOk 'acta' $acta.File }
 if ($newName) { Write-UiOk 'nombre del equipo' $(if ($renameOk) { "$newName al reiniciar" } else { "sigue $env:COMPUTERNAME" }) }
 if ($targetDomain) { Write-UiOk 'dominio' $(if (-not $domainOk) { "sigue $(if ($curDomain) { $curDomain } else { 'sin dominio' })" } elseif ($targetDomain -eq 'no') { 'sin dominio al reiniciar' } else { "$targetDomain al reiniciar" }) }
 Write-Log "Libre en C: antes $(Format-Size $freeBefore), despues $(Format-Size $freeAfter)"
-$restOk = (-not $vfail.Count) -and (-not $errors.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled)
+$restOk = (-not $vfail.Count) -and (-not $errors.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled) -and (-not @($traceRows | Where-Object Status -eq 'FALLO').Count)
 $ok = $restOk -and (-not $pendAll.Count)
 $pendOnly = $restOk -and $pendAll.Count -and $pendingTask
 if ($ok) { Say 'RESULTADO: OK, verificado. El usuario nuevo entra con su cuenta y Windows le crea un perfil limpio.' 'OK' }

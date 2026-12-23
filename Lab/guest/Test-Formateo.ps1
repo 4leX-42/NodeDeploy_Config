@@ -6,7 +6,8 @@
     del perfil de luis y otra en una carpeta suelta C:\Users\viejo.TEMP que apuntan FUERA (C:\LabRun\fuera*: no deben
     borrarse), tarea programada con el SID de luis en el nombre y entrada .bak del registro de perfiles.
     Pasadas: 1) -Simular (no cambia nada); 2) -Si -Conservar carla.prueba -NuevoNombre LAB-NUEVO (borra cuentas y
-    perfiles, renombra); 3) repetir no rompe nada; 4) perfil en uso: exit 3, tarea de arranque que lo borra y se quita sola. Resultado en C:\LabRun\reacond\result.json + informes.
+    perfiles, renombra); 3) repetir no rompe nada; 4) perfil en uso: exit 3, tarea de arranque que lo borra y se quita sola; 5) sin conservar a nadie: el rastro compartido (certificados de persona, credenciales en cache, Hello,
+    indice, copias de volumen, carpetas publicas...) se borra y lo del equipo se queda. Resultado en C:\LabRun\reacond\result.json + informes.
     Solo ASCII.
 #>
 $ErrorActionPreference = 'Continue'
@@ -46,8 +47,60 @@ cmd /c mklink /J 'C:\Users\viejo.TEMP\enlace' 'C:\LabRun\fuera2' | Out-Null
 Register-ScheduledTask -TaskName "OneDrive Standalone Update Task-$($luis.Sid)" -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit') -User SYSTEM -Force | Out-Null
 $pl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 New-Item -Path "$pl\$($ana.Sid).bak" -Force | Out-Null
+# Rastro fuera de los perfiles. Lo que solo puede escribir SYSTEM se planta con una tarea
+function Invoke-AsSystem([string]$Code) {
+    Set-Content 'C:\LabRun\sys.ps1' $Code -Encoding ASCII
+    Remove-Item 'C:\LabRun\sys.txt' -Force -ErrorAction SilentlyContinue
+    Register-ScheduledTask -TaskName LabSys -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\LabRun\sys.ps1') -User SYSTEM -RunLevel Highest -Force | Out-Null
+    Start-ScheduledTask -TaskName LabSys
+    # Hasta que haya contenido: el fichero existe un instante antes de tener el resultado (daba vacio de vez en cuando)
+    $txt = ''
+    for ($i = 0; $i -lt 180 -and -not $txt; $i++) { Start-Sleep -Milliseconds 500; $txt = "$(Get-Content 'C:\LabRun\sys.txt' -Raw -ErrorAction SilentlyContinue)".Trim() }
+    Unregister-ScheduledTask -TaskName LabSys -Confirm:$false
+    return $txt
+}
+function New-TestCert([string]$Subject) { (New-SelfSignedCertificate -Subject $Subject -CertStoreLocation Cert:\LocalMachine\My -KeyUsage DigitalSignature -Type Custom).Thumbprint }
+$ghost = 'S-1-5-21-1111111111-2222222222-3333333333-1105'   # usuario de dominio que ya no tiene perfil
+$cPers = New-TestCert 'CN=PRUEBA LUIS - 12345678Z, G=LUIS, SN=PRUEBA'
+$cDev = New-TestCert "CN=$env:COMPUTERNAME"
+$cApp = New-TestCert 'CN=Servicio de una app'
+$gp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State'
+New-Item "$gp\$ghost" -Force | Out-Null; New-Item "$gp\$($carla.Sid)" -Force | Out-Null
+$seed = Invoke-AsSystem @"
+`$e = @()
+try { `$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SECURITY\Cache', `$true); `$b = [byte[]]`$k.GetValue('NL`$1'); `$b[0] = 7; `$b[100] = 9; `$k.SetValue('NL`$1', `$b, 'Binary'); `$k.Close() } catch { `$e += "cache: `$_" }
+try {
+    foreach (`$x in @(@('{lab-ghost}', '$ghost'), @('{lab-carla}', '$($carla.Sid)'))) {
+        `$d = "C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc\`$(`$x[0])"; New-Item -ItemType Directory -Force `$d | Out-Null
+        [IO.File]::WriteAllBytes("`$d\1.dat", [Text.Encoding]::Unicode.GetBytes(`$x[1] + [char]0))
+    }
+} catch { `$e += "ngc: `$_" }
+try { `$d = 'C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\Windows\CloudAPCache\AzureAD\labhash'; New-Item -ItemType Directory -Force `$d | Out-Null; Set-Content "`$d\x" 1 } catch { `$e += "cloudap: `$_" }
+try { New-Item -ItemType Directory -Force 'C:\Windows\System32\WinBioDatabase' | Out-Null; Set-Content 'C:\Windows\System32\WinBioDatabase\lab.DAT' 1 } catch { `$e += "bio: `$_" }
+Set-Content C:\LabRun\sys.txt "listo `$(`$e -join ' / ')"
+"@
+Chk "montaje: rastro de SYSTEM plantado ($seed)" ($seed -eq 'listo')
+Set-Content 'C:\Windows\Temp\lab_resto.txt' 'resto'; Set-Content 'C:\Users\Public\Documents\lab_publico.txt' 'resto'; Set-Content 'C:\Windows\System32\spool\PRINTERS\lab.spl' 'documento'
+New-Item -ItemType Directory -Force 'C:\Windows.old\Users\viejo' | Out-Null; Set-Content 'C:\Windows.old\Users\viejo\a.txt' 'resto'
+New-Item -ItemType Directory -Force "C:\OneDriveTemp\$ghost" | Out-Null
+$shadow = (Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = 'C:\'; Context = 'ClientAccessible' }).ShadowID
+Chk 'montaje: copia de volumen creada' ([bool]$shadow)
+# WbioSrvc arranca bajo demanda y se para solo sin lector: de ese se mira el tipo de inicio y que arranque
+$svcBefore = @(Get-Service WSearch, Spooler -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Status)/$($_.StartType)" }) -join ' '
+$evBefore = (Get-WinEvent -ListLog Security).RecordCount
+$appsBefore = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*').Count
 $before = @(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special }).Count
 Chk 'montaje: 3 perfiles y 1 cuenta sin perfil creados' ([bool]($ana.Path -and $luis.Path -and $carla.Path -and $sinp.Sid))
+
+# Wi-Fi: la VM no tiene adaptador; se prueban la lectura del nombre (con emoji, UTF-8 sin BOM) y la regla de cuales se quedan
+$ast = [Management.Automation.Language.Parser]::ParseFile($ps1, [ref]$null, [ref]$null)
+foreach ($fn in 'Get-WifiProfiles', 'Get-WifiKeepReason') { . ([scriptblock]::Create($ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true).Extent.Text)) }
+$wd = "$env:ProgramData\Microsoft\Wlansvc\Profiles\Interfaces\{lab}"; New-Item -ItemType Directory -Force $wd | Out-Null
+$emoji = 'Movil ' + [char]::ConvertFromUtf32(0x1F4F1); $n = 0
+foreach ($w in 'Andersen', 'Andersen-Invitados', 'Casa', 'Conectada', 'Salvada', $emoji) { $n++; [IO.File]::WriteAllText("$wd\$n.xml", "<?xml version=`"1.0`"?><WLANProfile xmlns=`"http://www.microsoft.com/networking/WLAN/profile/v1`"><name>$w</name></WLANProfile>", (New-Object Text.UTF8Encoding $false)) }
+$gone = @(Get-WifiProfiles | Where-Object { -not (Get-WifiKeepReason $_.Name @('Conectada') @('Salvada')) } | ForEach-Object { $_.Name } | Sort-Object)
+Chk 'wifi: se borran Casa y la del emoji; se quedan Andersen, la conectada y la de -ConservarWifi' (($gone -join '|') -ceq ((@('Casa', $emoji) | Sort-Object) -join '|'))
+Remove-Item $wd -Recurse -Force
 
 # 1) Simulacion
 $t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Simular -StatePath "$out\state" *> "$out\pasada1_simular.txt" }
@@ -55,6 +108,7 @@ $rc1 = $LASTEXITCODE
 Chk "simular: exit 10 (fue $rc1)" ($rc1 -eq 10)
 Chk 'simular: no cambia perfiles ni cuentas' (((@(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special }).Count) -eq $before) -and [bool](Get-LocalUser 'sinperfil.prueba' -ErrorAction SilentlyContinue))
 Chk 'simular: lista la cuenta sin perfil y la carpeta suelta' ((Select-String -Path "$out\pasada1_simular.txt" -Pattern 'sinperfil.prueba' -Quiet) -and (Select-String -Path "$out\pasada1_simular.txt" -Pattern 'viejo.TEMP' -Quiet))
+Chk 'simular: no toca el rastro y avisa del certificado de persona' ((Test-Path "Cert:\LocalMachine\My\$cPers") -and (Test-Path 'C:\Windows\Temp\lab_resto.txt') -and (Select-String -Path "$out\pasada1_simular.txt" -Pattern 'certificado de persona' -Quiet))
 Chk 'simular: deja copia del informe en StatePath' ([bool](Get-ChildItem "$out\state" -Filter *.txt -ErrorAction SilentlyContinue))
 Add-Content "$out\test.txt" ("       simular tardo {0:N1} s" -f $t.TotalSeconds)
 
@@ -76,18 +130,31 @@ Chk 'pasada 2: carpeta suelta viejo.TEMP borrada' (-not (Test-Path 'C:\Users\vie
 Chk 'pasada 2: union del perfil NO siguio fuera (fuera1 intacto)' (Test-Path 'C:\LabRun\fuera1\importante.txt')
 Chk 'pasada 2: union de carpeta suelta NO siguio fuera (fuera2 intacto)' (Test-Path 'C:\LabRun\fuera2\importante.txt')
 Chk 'pasada 2: entrada .bak borrada' (-not (Test-Path "$pl\$($ana.Sid).bak"))
-Chk 'pasada 2: no toca tareas del equipo (la de luis sigue)' ([bool](Get-ScheduledTask -TaskName "OneDrive Standalone Update Task-$($luis.Sid)" -ErrorAction SilentlyContinue))
+Chk 'pasada 2: tarea con el SID de luis borrada' (-not (Get-ScheduledTask -TaskName "OneDrive Standalone Update Task-$($luis.Sid)" -ErrorAction SilentlyContinue))
+# Con carla conservada: lo que lleva SID se borra solo si es de alguien que ya no esta; lo compartido se omite
+$acta2 = Get-ChildItem "$out\state" -Filter 'Acta_*.txt' | Sort-Object LastWriteTime | Select-Object -Last 1
+$a2 = "$(Get-Content $acta2.FullName -Raw)"
+Chk 'pasada 2: acta PARCIAL (se conserva a carla), con ana y luis' ($a2 -match 'Resultado\s+PARCIAL' -and $a2 -match 'ana\.prueba' -and $a2 -match 'luis\.prueba')
+Chk 'pasada 2: certificado y carpeta publica compartidos se omiten' ((Test-Path "Cert:\LocalMachine\My\$cPers") -and (Test-Path 'C:\Users\Public\Documents\lab_publico.txt'))
+Chk 'pasada 2: directiva del SID sin perfil borrada, la de carla sigue' ((-not (Test-Path "$gp\$ghost")) -and (Test-Path "$gp\$($carla.Sid)"))
+Chk 'pasada 2: OneDriveTemp del SID sin perfil, temporales, cola y Windows.old borrados' (-not ((Test-Path "C:\OneDriveTemp\$ghost") -or (Test-Path 'C:\Windows\Temp\lab_resto.txt') -or (Test-Path 'C:\Windows\System32\spool\PRINTERS\lab.spl') -or (Test-Path 'C:\Windows.old\Users')))
+Chk 'pasada 2: copia de volumen borrada' (-not (Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $shadow))
+$ng = Invoke-AsSystem "`$n='C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc'; Set-Content C:\LabRun\sys.txt ('{0} {1}' -f (Test-Path `"`$n\{lab-ghost}`"), (Test-Path `"`$n\{lab-carla}`"))"
+Chk "pasada 2: Hello del SID sin perfil borrado, el de carla sigue ($ng)" ($ng -eq 'False True')
+Chk 'pasada 2: sin tarea ni ficheros de trabajo del rastro' (-not (Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Rastro' -ErrorAction SilentlyContinue) -and -not (Get-ChildItem (Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\informes') -Filter 'rastro_*'))
 $pending = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').ComputerName
 Chk "pasada 2: nombre pendiente LAB-NUEVO (es $pending)" ($pending -eq 'LAB-NUEVO')
 
-# 3) Repetir no rompe nada (no queda nada que borrar: exit 5 = sin cambios). Antes, una tarea de una version anterior que
+# 3) Repetir no rompe nada: sin perfiles que borrar, la accion 1 limpia igual el rastro (exit 0). Antes, una tarea de una version anterior que
 #    apunta a ProgramData con un SID sin perfil: la pasada la quita y no la rehace (la copia vieja se deja: es inerte)
 $legacy = 'C:\ProgramData\NodeDeploy\formateo\Formateo.ps1'
 New-Item -ItemType Directory -Force (Split-Path $legacy) | Out-Null
 Set-Content $legacy '# copia vieja' -Encoding ASCII
+Set-Content 'C:\Windows\Temp\lab_resto3.txt' 'resto'
 Register-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-File `"$legacy`" -Pendientes S-1-5-21-1-2-3-1001") -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal (New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount) -Force | Out-Null
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Conservar carla.prueba *> "$out\pasada3_repetir.txt"
-Chk "pasada 3 (repetir): sin cambios, exit 5 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 5)
+Chk "pasada 3 (repetir): exit 0 (fue $LASTEXITCODE)" ($LASTEXITCODE -eq 0)
+Chk 'pasada 3: sin perfiles que borrar limpia el rastro (temporal nuevo)' (-not (Test-Path 'C:\Windows\Temp\lab_resto3.txt'))
 Chk 'pasada 3: tarea de version anterior quitada' (-not (Get-ScheduledTask -TaskName 'NodeDeploy-Formateo-Pendientes' -ErrorAction SilentlyContinue))
 $logDir = Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\informes'
 $logAcl = Get-Acl $logDir
@@ -142,6 +209,33 @@ Chk 'pasada 4: la tarea se quita sola al terminar' (-not (Get-ScheduledTask -Tas
 Chk 'pasada 4: perfil, carpeta y cuenta de pend.prueba borrados' ((-not (Get-CimInstance Win32_UserProfile -Filter "SID='$($pend.Sid)'")) -and (-not (Test-Path $pend.Path)) -and (-not (Get-LocalUser -Name 'pend.prueba' -ErrorAction SilentlyContinue)))
 Chk 'pasada 4: la copia del script se borra' (-not (Test-Path $copyPs1))
 Chk 'pasada 4: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction SilentlyContinue))
+
+# 5) Sin conservar a nadie: cae lo compartido; lo del equipo se queda
+Set-Content 'C:\Windows\Temp\lab_resto.txt' 'resto'
+$t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Tecnico lab.tecnico -Ticket T-1 -StatePath "$out\state5" *> "$out\pasada5_todo.txt" }
+$rc5 = $LASTEXITCODE
+Add-Content "$out\test.txt" ("       pasada 5 tardo {0:N1} s" -f $t.TotalSeconds)
+Chk "pasada 5: exit 0 (fue $rc5)" ($rc5 -eq 0)
+Chk 'pasada 5: certificado de persona borrado; el del equipo y el de la app siguen' ((-not (Test-Path "Cert:\LocalMachine\My\$cPers")) -and (Test-Path "Cert:\LocalMachine\My\$cDev") -and (Test-Path "Cert:\LocalMachine\My\$cApp"))
+$sy = Invoke-AsSystem @'
+$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SECURITY\Cache'); $nz = 0
+foreach ($v in $k.GetValueNames()) { if ($v -match '^NL\$\d+$' -and [BitConverter]::ToString([byte[]]$k.GetValue($v)) -ne [BitConverter]::ToString([byte[]]$k.GetValue('NL$10'))) { $nz++ } }
+$r = @("cache=$nz", "control=$($k.GetValueNames() -contains 'NL$Control')", "ngc=$(Test-Path 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc\{lab-carla}')", "entra=$(Test-Path 'C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\Windows\CloudAPCache\AzureAD\labhash')", "bio=$(Test-Path 'C:\Windows\System32\WinBioDatabase\lab.DAT')")
+Set-Content C:\LabRun\sys.txt ($r -join ' ')
+'@
+Chk "pasada 5: credenciales, Hello, Entra y biometria borrados ($sy)" ($sy -eq 'cache=0 control=True ngc=False entra=False bio=False')
+Chk 'pasada 5: carpeta publica y temporales borrados' (-not ((Test-Path 'C:\Users\Public\Documents\lab_publico.txt') -or (Test-Path 'C:\Windows\Temp\lab_resto.txt')))
+Start-Sleep -Seconds 5
+$bio0 = (Get-Service WbioSrvc).StartType; $bioOk = $false; try { Start-Service WbioSrvc -ErrorAction Stop; $bioOk = $bio0 -eq 'Manual' } catch {}
+Chk 'pasada 5: el servicio de biometria sigue pudiendo arrancar' $bioOk
+$svcAfter = @(Get-Service WSearch, Spooler -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Status)/$($_.StartType)" }) -join ' '
+Chk "pasada 5: servicios como estaban ($svcBefore | $svcAfter)" ($svcBefore -eq $svcAfter)
+Chk 'pasada 5: apps y registro de seguridad intactos' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*').Count -eq $appsBefore -and (Get-WinEvent -ListLog Security).RecordCount -ge $evBefore)
+$a5 = "$(Get-Content (Get-ChildItem "$out\state5" -Filter 'Acta_*.txt' | Select-Object -Last 1).FullName -Raw)"
+Chk 'pasada 5: credenciales en cache: solo contaba 1 ocupada (la plantada)' ($a5 -match 'dominio en cache \| entradas: 1\r?\n')
+Chk 'pasada 5: acta COMPLETO con tecnico y ticket' ($a5 -match 'Resultado\s+COMPLETO' -and $a5 -match 'lab\.tecnico' -and $a5 -match 'T-1')
+$rd = @((Get-Acl $logDir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' })
+Chk 'pasada 5: los usuarios no pueden leer informes ni actas' (-not $rd.Count)
 
 Copy-Item (Join-Path $env:ProgramFiles 'NodeDeploy\Formateo\informes\*.txt') $out -ErrorAction SilentlyContinue
 $all = -not ($checks.Values -contains $false)

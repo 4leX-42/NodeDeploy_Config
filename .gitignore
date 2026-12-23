@@ -58,4 +58,4 @@ Lab/results/
 # Zips de logs que deja el script si no hay red
 LOGS_preparation/
 # Informes de Formateo (nombres de usuarios del equipo)
-Formateo/informes/
+**/*Formateo/informes/
