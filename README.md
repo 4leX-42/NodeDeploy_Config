@@ -40,25 +40,25 @@ La carpeta `Formateo\` funciona sola, sin el resto de NodeDeploy
 
 | Área | Elemento |
 |---|---|
-| Cuentas | Cuentas locales, con o sin perfil |
-| Perfiles | Locales, de dominio, de Entra y huérfanos; carpetas sueltas de `C:\Users`; `ProfileList\<SID>` y `.bak` |
-| Certificados | Almacén del usuario (con el perfil); los de persona en `LocalMachine\My` ◆, con su clave privada |
-| Credenciales | Dominio en caché (`SECURITY\Cache\NL$n`) ◆; Entra y cuenta Microsoft (`CloudAPCache`) ◆ |
-| Windows Hello | Contenedores `Ngc` del SID; huella y cara (`WinBioDatabase`) ◆ |
-| Inicio de sesión | Último usuario (`LogonUI`); autologon con `DefaultPassword` |
-| Wi-Fi | Perfiles guardados y sus claves ◆ |
-| Índice | Base de Windows Search (se regenera) |
-| Caché y temporales | `Windows\Temp`, `Prefetch`, `INetCache` y `Temp` de las cuentas de servicio |
-| Volcados | `MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `CrashDumps`, informes WER |
-| Impresión | Documentos en cola (`.spl`, `.shd`) |
-| Archivos sin conexión | Caché `CSC`, al reiniciar ◆ |
-| Registro por SID | `bam`, `dam`, `Group Policy`, `IdentityStore`, `AccountPicture`, `ProfileGuid` |
-| Carpetas por SID | `$Recycle.Bin`, `OneDriveTemp`, `ProgramData\Packages`, `GroupPolicy\Users`, `GroupPolicyUsers`, `AccountPictures` |
-| Tareas programadas | Las del usuario o con su SID |
-| Carpetas públicas | Documentos, Descargas, Imágenes, Música, Vídeos y Escritorio ◆ |
-| Windows anterior | `Windows.old\Users` |
-| Copias de volumen | Puntos de restauración e instantáneas VSS |
-| Espacio libre | TRIM en SSD internos (ver *Borrado en disco*) |
+| Cuentas | Cuentas locales, tengan perfil o no |
+| Perfiles | Los locales, de dominio, de Entra y huérfanos, con su entrada en el registro (`ProfileList\<SID>` y `.bak`), más las carpetas sueltas de `C:\Users` |
+| Certificados | Los del usuario se van con su perfil; los personales guardados en el equipo (`LocalMachine\My`) se borran con su clave privada ◆ |
+| Credenciales | Inicios de sesión en caché de dominio (`SECURITY\Cache\NL$n`) ◆ y de Entra o cuenta Microsoft (`CloudAPCache`) ◆ |
+| Windows Hello | PIN y claves del usuario (`Ngc`); plantillas de huella y cara (`WinBioDatabase`) ◆ |
+| Inicio de sesión | Nombre del último usuario (`LogonUI`) y autologon con la contraseña en claro (`DefaultPassword`) |
+| Wi-Fi | Redes guardadas con su clave ◆ |
+| Índice de búsqueda | Base de Windows Search, que guarda texto de documentos y correos; Windows la rehace sola |
+| Caché y temporales | `Windows\Temp`, `Prefetch` y los `INetCache` y `Temp` de las cuentas de servicio |
+| Volcados de memoria | `MEMORY.DMP`, `Minidump`, `LiveKernelReports`, `CrashDumps` e informes de error (WER) |
+| Impresión | Documentos que se quedaron en la cola (`.spl`, `.shd`) |
+| Archivos sin conexión | Copias locales de carpetas de red (`CSC`); Windows las vacía al reiniciar ◆ |
+| Registro | Claves con el SID del usuario en `bam`, `dam`, `Group Policy`, `IdentityStore`, `AccountPicture` y `ProfileGuid` |
+| Carpetas del sistema | Las que llevan su SID en `$Recycle.Bin`, `OneDriveTemp`, `ProgramData\Packages`, `GroupPolicy\Users`, `GroupPolicyUsers` y `AccountPictures` |
+| Tareas programadas | Las que se ejecutan como el usuario o llevan su SID |
+| Carpetas públicas | Contenido de Documentos, Descargas, Imágenes, Música, Vídeos y Escritorio ◆ |
+| Windows anterior | Perfiles que quedaron en `Windows.old\Users` |
+| Copias de volumen | Puntos de restauración e instantáneas VSS, que conservan versiones antiguas de sus ficheros |
+| Espacio libre | TRIM en los SSD internos (ver *Borrado en disco*) |
 
 ◆ No se toca si se conserva el perfil de otra persona; el acta sale entonces como `PARCIAL`
 
@@ -66,12 +66,12 @@ La carpeta `Formateo\` funciona sola, sin el resto de NodeDeploy
 
 | Área | Elemento |
 |---|---|
-| Sistema | Windows, apps, grupos, impresoras |
-| Identidad | Unión al dominio, a Entra y a Intune |
-| Cuentas | Sesión actual, Administrador (`-500`), Invitado e internas |
-| Certificados | Los del equipo: Intune, Entra, dominio, apps |
-| Wi-Fi | `Andersen*`, la conectada y las de directiva |
-| Registros de eventos | Todos (evidencia, A 8.15) |
+| Sistema | Windows, apps, grupos locales e impresoras |
+| Identidad | La unión al dominio, a Entra y a Intune |
+| Cuentas | La sesión que lo lanza, el Administrador local (`-500`), Invitado y las internas de Windows |
+| Certificados | Los del propio equipo: Intune, Entra, dominio y apps |
+| Wi-Fi | Las de Andersen (`Andersen*`), la conectada y las que pone una directiva |
+| Registros de eventos | Todos, porque sirven de evidencia (control A 8.15) |
 | Carpetas públicas | Accesos directos y carpetas de apps instaladas |
 
 ### Borrado en disco
