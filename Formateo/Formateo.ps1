@@ -71,37 +71,146 @@ try { New-Item -ItemType Directory -Force -Path $logDir -ErrorAction Stop | Out-
 catch { $logDir = $env:TEMP }   # sin admin no se puede crear; el script sale enseguida con exit 4
 $Script:LogFile = Join-Path $logDir "Formateo_$($env:COMPUTERNAME)_$stamp.txt"
 
-#region Consola (estilo NodeDeploy: verde sobre negro) e informe
-$Script:H = [string][char]0x2550   # doble linea
-$Script:Q = [string][char]0x00BB   # >>
-$Script:P = [string][char]0x203A   # >
-function Write-UiRule([string]$Title) {
-    $w = 70; try { $w = [Math]::Min(70, [Console]::WindowWidth - 3) } catch {}
-    $pc = "$env:COMPUTERNAME"
-    $fill = [Math]::Max(3, $w - 21 - $Title.Length - $pc.Length)
-    Write-Host ''
-    Write-Host "  $($H * 2) " -ForegroundColor DarkGreen -NoNewline
-    Write-Host 'NODEDEPLOY' -ForegroundColor Green -NoNewline
-    Write-Host " $($H * 2) " -ForegroundColor DarkGreen -NoNewline
-    Write-Host $Title -ForegroundColor Gray -NoNewline
-    Write-Host (' ' + ($H * $fill) + ' ') -ForegroundColor DarkGreen -NoNewline
-    Write-Host $pc -ForegroundColor Green -NoNewline
-    Write-Host " $($H * 2)" -ForegroundColor DarkGreen
+#region Consola (riel: los pasos hechos se pliegan, el actual se abre) e informe
+# Una linea es una lista de pares color, texto. En vivo se compone la pantalla entera en memoria y se escriben solo las
+# lineas que cambian, en una sola llamada. Sin consola (redirigido, -Simular) sale el mismo texto seguido, sin dibujar.
+$Script:UiPrompt = [string][char]0x203A      # >
+$Script:Sq = [string][char]0x25A0     # cuadro lleno
+$Script:Sqo = [string][char]0x25A1    # cuadro vacio
+$Script:Rail = [string][char]0x2502   # linea vertical
+$Script:Bar1 = [string][char]0x2501; $Script:Bar0 = [string][char]0x2500
+$Script:UiEsc = [string][char]27
+$Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78' }
+$Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow' }   # consola sin color de 24 bits
+$Script:Ui = @{ Live = $false; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
+    Head = ''; Body = (New-Object System.Collections.Generic.List[object]); Alerts = (New-Object System.Collections.Generic.List[string]); Dyn = @(); Prev = @(); Shown = -1 }
+
+function Start-Ui {
+    try {
+        if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected -or [Console]::WindowHeight -lt 10) { return }
+        $Script:Ui.Vt = [bool]$Host.UI.SupportsVirtualTerminal
+        $Script:Ui.Live = $true
+        Clear-Host
+    } catch { $Script:Ui.Live = $false }
 }
-function Write-UiNote([string]$Text) { Write-Host "  $Text" -ForegroundColor DarkGray }
-function Write-UiWarn([string]$Text) { Write-Host "  ! $Text" -ForegroundColor Yellow }
+function Get-UiWidth { $w = 79; try { $w = [Console]::WindowWidth - 1 } catch {}; return [Math]::Max(40, [Math]::Min(96, $w)) }
+function Get-SegLength($Seg) { $n = 0; for ($i = 1; $i -lt $Seg.Count; $i += 2) { $n += "$($Seg[$i])".Length }; return $n }
+function Limit-Seg($Seg, [int]$Max) {
+    # Recorta una linea al ancho: una linea partida por la consola descolocaria el resto
+    $r = @(); $n = 0
+    for ($i = 1; $i -lt $Seg.Count; $i += 2) {
+        $t = "$($Seg[$i])"; if ($n + $t.Length -gt $Max) { $t = $t.Substring(0, [Math]::Max(0, $Max - $n)) }
+        $n += $t.Length; $r += $Seg[$i - 1], $t
+    }
+    return , $r
+}
+function Split-UiText([string]$Text, [int]$Width) {
+    $out = @(); $line = ''
+    foreach ($w in $Text -split ' ') {
+        while ($w.Length -gt $Width) { if ($line) { $out += $line; $line = '' }; $out += $w.Substring(0, $Width); $w = $w.Substring($Width) }
+        if ($line -and ($line.Length + 1 + $w.Length) -gt $Width) { $out += $line; $line = $w } elseif ($line) { $line += " $w" } else { $line = $w }
+    }
+    return @($out + $line)
+}
+function Join-LeftRight($Left, $Right, [int]$Width) {
+    $gap = [Math]::Max(1, $Width - (Get-SegLength $Left) - (Get-SegLength $Right))
+    return , (@($Left) + @('f', (' ' * $gap)) + @($Right))
+}
+function ConvertTo-AnsiLine($Seg) { $s = ''; for ($i = 1; $i -lt $Seg.Count; $i += 2) { if ("$($Seg[$i])") { $s += "$($Script:UiEsc)[38;2;$($Script:UiRgb[$Seg[$i - 1]])m$($Seg[$i])" } }; return "$s$($Script:UiEsc)[0m" }
+function Write-SegPlain($Seg) {
+    if ($Script:Ui.Vt) { Write-Host (ConvertTo-AnsiLine $Seg); return }
+    for ($i = 1; $i -lt $Seg.Count; $i += 2) { if ("$($Seg[$i])") { Write-Host $Seg[$i] -ForegroundColor $Script:Ui16[$Seg[$i - 1]] -NoNewline } }
+    Write-Host ''
+}
+function Update-Ui {
+    if (-not $Script:Ui.Live) { return }
+    $u = $Script:Ui; $w = Get-UiWidth
+    $rows = New-Object System.Collections.Generic.List[object]
+    $rows.Add(@('f', '')); $rows.Add((Join-LeftRight @('f', '  formateo') @('m', $u.Head) ($w - 1))); $rows.Add(@('f', ''))
+    for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('a', "  $($Script:Sq)", 'm', ('  {0,-12}{1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
+    $promptRow = -1
+    if ($u.At -ge 0) {
+        if ($u.At) { $rows.Add(@('d', "  $($Script:Rail)")) }
+        $rows.Add(@('a', "  $($Script:Sq)  $($u.Steps[$u.At])")); $rows.Add(@('a', "  $($Script:Rail)"))
+        foreach ($b in $u.Body) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
+        foreach ($b in $u.Dyn) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
+        $promptRow = $rows.Count - 1
+        $rows.Add(@('a', "  $($Script:Rail)"))
+    }
+    foreach ($x in $u.Alerts) { foreach ($t in (Split-UiText $x ($w - 6))) { $rows.Add(@('h', "  x  $t")) } }
+    $h = [Console]::WindowHeight - 2
+    # Los pasos que faltan solo se ensenan si caben
+    $left = $u.Steps.Count - $u.At - 1
+    if ($rows.Count + $left -le $h) { for ($i = $u.At + 1; $i -lt $u.Steps.Count; $i++) { $rows.Add(@('d', "  $($Script:Sqo)", 'm', "  $($u.Steps[$i])")) } }
+    if ($rows.Count -gt $h) {
+        # No cabe (lista larga, ventana pequena): el contenido va seguido, con desplazamiento, para que no se pierda ninguna linea
+        if ($u.Shown -lt 0) { Clear-Host; $u.Shown = 0; Write-SegPlain @('a', "  $($Script:Sq)  $($u.Steps[$u.At])") }
+        for (; $u.Shown -lt $u.Body.Count; $u.Shown++) { Write-SegPlain (@('f', '     ') + $u.Body[$u.Shown]) }
+        if ($u.Dyn.Count) {
+            $s = Limit-Seg (@('f', '     ') + $u.Dyn[-1]) $w
+            if ($u.Prompt) { foreach ($b in @($u.Dyn | Select-Object -SkipLast 1)) { Write-SegPlain (@('f', '     ') + $b) }; Write-Host (-join @(for ($i = 1; $i -lt $s.Count; $i += 2) { $s[$i] })) -ForegroundColor Cyan -NoNewline }
+            else { $t = ''; for ($i = 1; $i -lt $s.Count; $i += 2) { $t += $s[$i] }; Write-Host ("`r" + $t.PadRight($w) + "`r") -NoNewline }
+        }
+        $u.Prev = @(); return
+    }
+    if ($u.Shown -ge 0) { Clear-Host; $u.Shown = -1; $u.Prev = @() }
+    $new = @($rows | ForEach-Object { ConvertTo-AnsiLine (Limit-Seg $_ $w) })
+    $max = [Math]::Max($new.Count, $u.Prev.Count)
+    if ($u.Vt) {
+        $sb = New-Object Text.StringBuilder; [void]$sb.Append("$($Script:UiEsc)[?25l")
+        for ($i = 0; $i -lt $max; $i++) {
+            $n = if ($i -lt $new.Count) { $new[$i] } else { '' }
+            if ($i -ge $u.Prev.Count -or $u.Prev[$i] -cne $n) { [void]$sb.Append("$($Script:UiEsc)[$($i + 1);1H$n$($Script:UiEsc)[K") }
+        }
+        if ($u.Prompt) { [void]$sb.Append("$($Script:UiEsc)[$($promptRow + 1);$([Math]::Min($w, (Get-SegLength $rows[$promptRow])) + 1)H") } else { [void]$sb.Append("$($Script:UiEsc)[$($new.Count + 1);1H") }
+        [void]$sb.Append("$($Script:UiEsc)[?25h")
+        Write-Host $sb.ToString() -NoNewline
+    } else {
+        $top = [Console]::WindowTop
+        for ($i = 0; $i -lt $max; $i++) {
+            $n = if ($i -lt $new.Count) { $new[$i] } else { '' }
+            if ($i -lt $u.Prev.Count -and $u.Prev[$i] -ceq $n) { continue }
+            [Console]::SetCursorPosition(0, $top + $i); Write-Host (' ' * $w) -NoNewline; [Console]::SetCursorPosition(0, $top + $i)
+            if ($i -lt $rows.Count) { $s = Limit-Seg $rows[$i] $w; for ($j = 1; $j -lt $s.Count; $j += 2) { if ("$($s[$j])") { Write-Host $s[$j] -ForegroundColor $Script:Ui16[$s[$j - 1]] -NoNewline } } }
+        }
+        if ($u.Prompt) { [Console]::SetCursorPosition([Math]::Min($w, (Get-SegLength $rows[$promptRow])), $top + $promptRow) } else { [Console]::SetCursorPosition(0, $top + $new.Count) }
+    }
+    $u.Prev = $new
+}
+function Set-UiStep([string]$Name) {
+    # Abre un paso; el anterior se pliega con su resumen (Set-UiSummary)
+    $u = $Script:Ui
+    if ($u.Steps -notcontains $Name) { $u.Steps = @($u.Steps[0..([Math]::Max(0, $u.At))]) + $Name + @($u.Steps | Select-Object -Skip ([Math]::Max(0, $u.At) + 1)) }
+    $u.At = [Array]::IndexOf($u.Steps, $Name); $u.Body.Clear(); $u.Dyn = @()
+    if ($u.Shown -ge 0) { Write-Host ''; $u.Shown = -1; Clear-Host; $u.Prev = @() }
+    if ($u.Live) { Update-Ui } else { Write-Host ''; Write-SegPlain @('a', "  $($Script:Sq)  $Name") }
+}
+function Set-UiSummary([string]$Name, [string]$Text) { $Script:Ui.Sum[$Name] = $Text }
+function Set-UiDyn([object[]]$Lines = @()) { if ($Script:Ui.Live) { $Script:Ui.Dyn = @($Lines); Update-Ui } }
+function Add-UiLine($Seg) { if ($Script:Ui.Live) { $Script:Ui.Body.Add($Seg); Update-Ui } else { Write-SegPlain (@('f', '     ') + $Seg) } }
+function Add-UiText([string]$Color, [string]$Text, [string]$Mark = '') {
+    # Texto largo en varias lineas; la marca (!, x) solo en la primera. Redirigido va entero en una linea
+    if (-not $Script:Ui.Live) { Add-UiLine @($Color, "$Mark$Text"); return }
+    $first = $true
+    foreach ($t in (Split-UiText $Text ((Get-UiWidth) - 6 - $Mark.Length))) { $Script:Ui.Body.Add(@($Color, $(if ($first) { $Mark } else { ' ' * $Mark.Length }), $(if ($Mark) { 'f' } else { $Color }), $t)); $first = $false }
+    Update-Ui
+}
+function Write-UiNote([string]$Text) { Add-UiText 'm' $Text }
+function Write-UiWarn([string]$Text) { Add-UiText 'y' $Text '! ' }
 function Write-UiOk([string]$Label, [string]$Value) {
-    Write-Host "  $Q " -ForegroundColor Green -NoNewline; Write-Host "$Label " -ForegroundColor Gray -NoNewline; Write-Host $Value -ForegroundColor Green
+    $w = (Get-UiWidth) - 6
+    if ($Label.Length + $Value.Length + 1 -gt $w) { Add-UiText 'm' $Label; Add-UiText 'f' $Value } else { Add-UiLine (Join-LeftRight @('m', $Label) @('f', $Value) $w) }
 }
 function Write-UiOption([string]$Key, [string]$Text, [string]$Hint = '') {
-    Write-Host ('   {0,2}  ' -f $Key) -ForegroundColor DarkGreen -NoNewline
-    Write-Host $Text -ForegroundColor Green -NoNewline
-    if ($Hint) { Write-Host "  $Hint" -ForegroundColor DarkGray } else { Write-Host '' }
+    $c = if ($Key -eq '0') { 'm' } else { 'f' }
+    Add-UiLine (Join-LeftRight @($c, "$Key  $Text") @('m', $Hint) ((Get-UiWidth) - 6))
 }
 function Read-UiText([string]$Label, [switch]$Secret) {
-    Write-Host "  $P " -ForegroundColor Green -NoNewline; Write-Host "$Label  " -ForegroundColor Gray -NoNewline
-    if ($Secret) { return (Read-Host -AsSecureString) }
-    return "$(Read-Host)".Trim()
+    $u = $Script:Ui
+    if ($u.Live) { $u.Dyn = @(@('f', ''), @('m', $Label), @('a', "$($Script:UiPrompt) ")); $u.Prompt = $true; Update-Ui }
+    else { Write-Host "  $($Script:UiPrompt) $Label  " -NoNewline }
+    try { if ($Secret) { return (Read-Host -AsSecureString) } else { return "$(Read-Host)".Trim() } }
+    finally { if ($u.Live) { $u.Prompt = $false; $u.Dyn = @(); $u.Prev = @(); if ($u.Shown -lt 0) { Clear-Host } } }
 }
 function Write-Log([string]$Msg, [string]$Lvl = 'INFO') {
     $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Lvl, $Msg
@@ -110,11 +219,15 @@ function Write-Log([string]$Msg, [string]$Lvl = 'INFO') {
 function Say([string]$Msg, [string]$Lvl = 'INFO') {
     Write-Log $Msg $Lvl
     switch ($Lvl) {
-        'OK'    { Write-Host "  + $Msg" -ForegroundColor Green }
+        'OK'    { Add-UiText 'a' $Msg }
         'WARN'  { Write-UiWarn $Msg }
-        'ERROR' { Write-Host "  x $Msg" -ForegroundColor Red }
+        'ERROR' { if ($Script:Ui.Live) { $Script:Ui.Alerts.Add($Msg); Update-Ui } else { Write-SegPlain @('h', "  x $Msg") } }   # en vivo se queda a la vista hasta el final
         default { Write-UiNote $Msg }
     }
+}
+function Get-UiBar([double]$Frac, [int]$Width) {
+    $n = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $Frac)) * $Width)
+    return , @('a', ($Script:Bar1 * $n), 'd', ($Script:Bar0 * ($Width - $n)))
 }
 function Format-Size([double]$Bytes) {
     if ($Bytes -lt 0) { return '?' }
@@ -123,7 +236,7 @@ function Format-Size([double]$Bytes) {
 }
 function Save-ReportCopy {
     if (-not $StatePath) { return }
-    try { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null; Copy-Item $Script:LogFile $StatePath -Force -ErrorAction Stop; if ($Script:ActaFile) { Copy-Item $Script:ActaFile $StatePath -Force -ErrorAction Stop }; Write-UiNote "copia del informe en $StatePath" }
+    try { New-Item -ItemType Directory -Force -Path $StatePath | Out-Null; Copy-Item $Script:LogFile $StatePath -Force -ErrorAction Stop; if ($Script:ActaFile) { Copy-Item $Script:ActaFile $StatePath -Force -ErrorAction Stop }; if (-not $Script:Ui.Live) { Write-UiNote "copia del informe en $StatePath" } }
     catch { Write-UiNote "no se pudo dejar copia del informe en $StatePath (disco de solo lectura?)" }
 }
 #endregion
@@ -222,9 +335,7 @@ function Read-DomainCredential([string]$Domain, [string]$Purpose) {
 }
 #endregion
 
-#region Barra de progreso (animada, con tiempo restante) y borrado en segundo plano
-$Script:CanAnimate = $true
-try { if ([Console]::IsOutputRedirected) { $Script:CanAnimate = $false } } catch { $Script:CanAnimate = $false }
+#region Borrado en segundo plano
 $Script:Spin = '|', '/', '-', '\'
 function Format-Eta([double]$Sec) {
     if ($Sec -lt 1) { return 'menos de 1 s' }
@@ -233,29 +344,15 @@ function Format-Eta([double]$Sec) {
     if ($t.TotalMinutes -ge 1) { return ('{0} min {1:00} s' -f $t.Minutes, $t.Seconds) }
     return ('{0} s' -f $t.Seconds)
 }
-function Get-LineWidth { $w = 79; try { $w = [Console]::WindowWidth - 1 } catch {}; return [Math]::Max(40, $w) }
-function Write-ProgressLine([double]$Frac, [double]$Eta, [string]$Text, [int]$Tick) {
-    if (-not $Script:CanAnimate) { return }
-    $Frac = [Math]::Max(0.0, [Math]::Min(1.0, $Frac))   # 1.0 y no 1: en 5.1, Min(1, 0.6) usa enteros y da 1
-    $barW = 24; $full = [int][Math]::Floor($Frac * $barW)
-    $etaTxt = if ($Frac -ge 1) { 'listo' } elseif ($Eta -lt 0) { 'calculando...' } else { 'quedan ~' + (Format-Eta $Eta) }
-    $tail = ' {0,3:N0}%  {1}  {2} {3}' -f ($Frac * 100), $etaTxt, $(if ($Frac -ge 1) { ' ' } else { $Script:Spin[$Tick % 4] }), $Text
-    $w = Get-LineWidth
-    $room = $w - 3 - $barW
-    if ($tail.Length -gt $room) { $tail = $tail.Substring(0, $room) }
-    Write-Host "`r  " -NoNewline
-    Write-Host ([string][char]0x2588 * $full) -ForegroundColor Green -NoNewline
-    Write-Host ([string][char]0x2591 * ($barW - $full)) -ForegroundColor DarkGreen -NoNewline
-    Write-Host $tail.PadRight($room) -ForegroundColor Gray -NoNewline
-}
-function Clear-ProgressLine { if ($Script:CanAnimate) { Write-Host ("`r" + (' ' * (Get-LineWidth)) + "`r") -NoNewline } }
 # Borra UN elemento (corre en otro runspace mientras se dibuja la barra): devuelve Status ok / loaded / error y Notes
 $Script:DeleteWorker = {
     param([string]$Kind, [string]$Sid, [string]$Path, [string]$LocalSid, [string]$PlKey)
     $r = [pscustomobject]@{ Status = 'ok'; Notes = @() }
     function Remove-FolderSafe([string]$P) {
         if (-not (Test-Path -LiteralPath $P)) { return $true }
-        & cmd.exe /c "rd /s /q `"\\?\$P`"" 2>$null | Out-Null
+        $si = New-Object Diagnostics.ProcessStartInfo "$env:windir\System32\cmd.exe", "/c rd /s /q `"\\?\$P`""
+        $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+        $pr = [Diagnostics.Process]::Start($si); $pr.WaitForExit(); $pr.Dispose()
         return -not (Test-Path -LiteralPath $P)
     }
     try {
@@ -288,7 +385,7 @@ $Error.Clear()
 trap {
     $Script:Unhandled++; $Script:UnhandledText += "$($_.Exception.Message)"
     Write-Log ('ERROR NO PREVISTO: {0} | {1}' -f $_.Exception.Message, ($_.InvocationInfo.PositionMessage -replace '\s+', ' ')) 'ERROR'
-    Write-Host "  x Error no previsto: $($_.Exception.Message) (detalle en el informe)" -ForegroundColor Red
+    if ($Script:Ui.Live) { $Script:Ui.Alerts.Add("error no previsto: $($_.Exception.Message) (detalle en el informe)"); Update-Ui } else { Write-Host "  x Error no previsto: $($_.Exception.Message) (detalle en el informe)" -ForegroundColor Red }
     continue
 }
 
@@ -382,7 +479,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
         Write-Log "Rastro | $Area | $Status | $Detail" $(if ($Status -eq 'FALLO') { 'ERROR' } elseif ($Status -eq 'REVISAR') { 'WARN' } else { 'INFO' })
     }
     function Invoke-Step([string]$Area, [scriptblock]$Do, [switch]$Shared) {
-        if ($StepFile) { try { Set-Content -LiteralPath $StepFile -Value $Area -Encoding ASCII -ErrorAction Stop } catch {} }
+        if ($StepFile) { try { Set-Content -LiteralPath $StepFile -Value (@($rows | ForEach-Object { "$($_.Status)|$($_.Area)|$($_.Secs)" }) + $Area) -Encoding ASCII -ErrorAction Stop } catch {} }
         if ($Shared -and $kept.Count) { Add-Row $Area 'OMITIDO' "compartido con un perfil que se conserva: $($kept -join ', ')"; return }
         $row0 = $rows.Count; $stepSw = [Diagnostics.Stopwatch]::StartNew()
         try { & $Do } catch { Add-Row $Area 'FALLO' $_.Exception.Message }
@@ -621,7 +718,7 @@ function Invoke-TraceCleanup([string]$SessionSid, [string[]]$DeletedSids = @(), 
             if ($off) { Add-Row "Espacio libre de $d" 'REVISAR' 'TRIM desactivado en Windows: fsutil behavior set DisableDeleteNotify 0 y repetir'; return }
             # Sin TRIM no queda nada a la vista, pero lo borrado podria recuperarse con herramientas: decide una persona
             try { Optimize-Volume -DriveLetter $d[0] -ReTrim -ErrorAction Stop }
-            catch { Add-Row "Espacio libre de $d" 'REVISAR' "el disco no admite TRIM ($(("$($_.Exception.Message)" -split "`r?`n")[0])). Sobrescribir (horas): cipher /w:$d\"; return }
+            catch { Write-Log "TRIM en $($d): $($_.Exception.Message)" 'WARN'; Add-Row "Espacio libre de $d" 'REVISAR' "el disco no admite TRIM. Sobrescribir (horas): cipher /w:$d\"; return }
             Add-Row "Espacio libre de $d" $(if ($media -eq 'SSD') { 'BORRADO' } else { 'REVISAR' }) "TRIM enviado a todo el espacio libre (disco $(if ($media) { $media } else { 'de tipo desconocido' }))"
         }
         Invoke-Step "BitLocker en $d" {
@@ -679,7 +776,7 @@ function Format-LogItems([string[]]$Items, [int]$Max = 15) {
 function Format-TraceLines($Rows) {
     $mark = @{ 'BORRADO' = '[OK]'; 'FALLO' = '[X]'; 'REVISAR' = '[!]'; 'OMITIDO' = '[-]'; 'AL REINICIAR' = '[..]' }
     foreach ($r in @($Rows | Where-Object { $mark.ContainsKey("$($_.Status)") })) {
-        ('{0,-6}{1,-44}{2,8}' -f $mark["$($r.Status)"], $r.Area, $(if ($r.Secs) { "$($r.Secs) s" } else { '' })).TrimEnd()
+        ('{0,-6}{1,-44}{2,8}' -f $mark["$($r.Status)"], $r.Area, $(if ($r.Secs) { "$($r.Secs) s".Replace('.', ',') } else { '' })).TrimEnd()
         "      $($r.Detail)"
         Format-LogItems $r.Items
     }
@@ -771,7 +868,10 @@ if ($Pendientes) {
 #endregion
 
 Write-Log "Formateo.ps1 | equipo $env:COMPUTERNAME | usuario $env:USERDOMAIN\$env:USERNAME | Simular=$Simular Si=$Si Conservar=$($Conservar -join ',') NuevoNombre=$NuevoNombre Dominio=$Dominio"
-Write-UiRule 'formateo para otro usuario'
+if (-not $Simular) { Start-Ui }
+$Script:Ui.Head = $env:COMPUTERNAME
+if ($Si) { $Script:Ui.Steps = @('usuarios', 'borrar', 'rastro', 'comprobar') }
+Set-UiStep $Script:Ui.Steps[0]
 
 # 0) Comprobaciones previas
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -863,10 +963,16 @@ function Invoke-TraceAsSystem([string[]]$DeletedSids, [string[]]$PendingSids) {
                 Start-Sleep -Seconds 2
                 if (-not (Test-Path -LiteralPath "$job.hecho")) { throw "la tarea termino sin resultado (codigo $((Get-ScheduledTaskInfo -TaskPath '\' -TaskName $task).LastTaskResult))" }
             }
-            if ($Script:CanAnimate) {
-                $txt = "$(Get-Content -LiteralPath "$job.paso" -ErrorAction SilentlyContinue | Select-Object -First 1)"
-                $line = "  $($Script:Spin[$tick % 4]) $txt"; $w = Get-LineWidth; if ($line.Length -gt $w) { $line = $line.Substring(0, $w) }
-                Write-Host ("`r" + $line.PadRight($w)) -NoNewline -ForegroundColor DarkGray
+            if ($Script:Ui.Live) {
+                # Lo ultimo hecho y lo que se esta haciendo; lo que no tenia nada que borrar no se ensena
+                $st = @(Get-Content -LiteralPath "$job.paso" -ErrorAction SilentlyContinue | Where-Object { $_ })
+                if ($st.Count) {
+                    $w = (Get-UiWidth) - 6
+                    $done = @($st | Select-Object -SkipLast 1 | ForEach-Object { , ($_ -split '\|') } | Where-Object { $_[0] -notin 'LIMPIO', 'SE QUEDA' } | Select-Object -Last 10)
+                    $dyn = @($done | ForEach-Object { , (Join-LeftRight @($(if ($_[0] -eq 'BORRADO') { 'a' } elseif ($_[0] -eq 'FALLO') { 'h' } else { 'y' }), "$($Script:Sq) ", 'f', $_[1]) @('m', $(if ($_[2] -and $_[2] -ne '0') { "$($_[2]) s".Replace('.', ',') } else { '' })) $w) })
+                    $dyn += , @('a', "$($Script:Spin[$tick % 4]) $($st[-1])")
+                    Set-UiDyn $dyn
+                }
             }
             $tick++; Start-Sleep -Milliseconds 250
         }
@@ -874,14 +980,14 @@ function Invoke-TraceAsSystem([string[]]$DeletedSids, [string[]]$PendingSids) {
     } catch {
         return @([pscustomobject]@{ Area = 'Limpieza del rastro'; Status = 'FALLO'; Detail = $_.Exception.Message })
     } finally {
-        Clear-ProgressLine
+        Set-UiDyn
         Write-Log "Limpieza del rastro: $([int]$sw.Elapsed.TotalSeconds) s"
         Unregister-ScheduledTask -TaskPath '\' -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
         foreach ($f in $job, "$job.paso", "$job.tmp", "$job.hecho") { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     }
 }
 function Show-TracePreview {
-    Write-UiRule 'rastro en el equipo'
+    if (-not $Script:Ui.Live) { Set-UiStep 'rastro' }
     Write-Log '== RASTRO (antes) =='
     $certs = @(Get-MachineCertificates)
     foreach ($c in @($certs | Where-Object Personal)) { Say "certificado de persona, se borra: $($c.Subject) ($($c.Why))" 'WARN' }
@@ -971,10 +1077,10 @@ function Get-StateNote {
 $cs = Get-CimInstance Win32_ComputerSystem
 $curDomain = if ($cs.PartOfDomain) { $cs.Domain.ToLower() } else { $null }
 $freeBefore = [double](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
-Write-UiOk 'sesion' "$($me.Name)$(if ($mySid -eq $adminSid) { ' (Administrador local)' })"
-Write-UiOk 'equipo' "$env:COMPUTERNAME | $(if ($curDomain) { "dominio $curDomain" } else { 'sin dominio' })"
+$Script:Ui.Head = "$env:COMPUTERNAME  $(if ($curDomain) { $curDomain } else { 'sin dominio' })"
+if (-not $Script:Ui.Live) { Write-UiOk 'sesion' "$($me.Name)$(if ($mySid -eq $adminSid) { ' (Administrador local)' })"; Write-UiOk 'equipo' $Script:Ui.Head }
 Write-Log "Equipo: $env:COMPUTERNAME | dominio: $(if ($curDomain) { $curDomain } else { 'no' }) | sesion local: $sessionIsLocal"
-if ($mySid -ne $adminSid) { Say "La sesion abierta es $($me.Name), no el Administrador local: esa cuenta se queda. Lo normal es entrar como Administrador." 'WARN' }
+if ($mySid -ne $adminSid) { Say "La sesion es $($me.Name), no el Administrador local: esa cuenta se queda" 'WARN'; if ($Script:Ui.Live) { Add-UiLine @('f', '') } }
 
 #region Accion 1: localizar cuentas y perfiles
 function Find-Accounts {
@@ -991,6 +1097,7 @@ function Find-Accounts {
         return ''
     }
     foreach ($prof in $profiles) {
+        Set-UiDyn @(, @('m', "midiendo $($prof.LocalPath)"))
         $acct  = Get-AccountName $prof.SID
         $local = $locals | Where-Object { $_.SID.Value -eq $prof.SID } | Select-Object -First 1
         $isMachine = [bool]($machineSidPrefix -and $prof.SID.StartsWith($machineSidPrefix))
@@ -1021,34 +1128,37 @@ function Find-Accounts {
     return [pscustomobject]@{ Items = $items.ToArray(); Kept = $kept.ToArray() }
 }
 function Show-Accounts($Found) {
-    Write-UiRule 'cuentas y perfiles'
+    Set-UiDyn
     Write-Log '== CUENTAS Y PERFILES =='
-    foreach ($k in $Found.Kept) { Write-UiOk 'se queda' $k; Write-Log "Se queda: $k" }
-    if (-not $Found.Items.Count) { Write-Host ''; Say 'No hay cuentas ni perfiles de otros usuarios que borrar.' 'OK'; return }
-    Write-Host ''
+    if (-not $Found.Items.Count) { foreach ($k in $Found.Kept) { Write-UiOk 'se queda' $k; Write-Log "Se queda: $k" }; Say 'No hay cuentas ni perfiles de otros usuarios que borrar.' 'OK'; return }
+    $w = (Get-UiWidth) - 6
     for ($i = 0; $i -lt $Found.Items.Count; $i++) {
         $it = $Found.Items[$i]
         $last = if ($it.LastUse) { ([datetime]$it.LastUse).ToString('yyyy-MM-dd') } else { 'nunca' }
-        Write-Host ('   {0,2}  ' -f ($i + 1)) -ForegroundColor DarkGreen -NoNewline
-        Write-Host ('{0,-34} ' -f $it.Label) -ForegroundColor Green -NoNewline
-        Write-Host ('{0,-38} {1,9}  {2}{3}' -f $it.Kind, (Format-Size $it.Bytes), $last, $(if ($it.Loaded) { '  [sesion abierta: se cierra]' } else { '' })) -ForegroundColor DarkGray
+        $short = switch -Wildcard ($it.Kind) { 'cuenta local + perfil' { 'local' } 'cuenta local sin*' { 'sin perfil' } '*Entra*' { 'Entra' } '*dominio*' { 'dominio' } 'perfil huerfano' { 'huerfano' } default { 'carpeta' } }
+        $name = "$($it.Label)" -replace '^\([^)]*\) ', ''
+        $right = '{0}  {1}  {2,9}' -f $short.PadRight(10), $last.PadRight(10), (Format-Size $it.Bytes)
+        $room = $w - $right.Length - 6
+        if ($name.Length -gt $room) { $name = $name.Substring(0, $room - 3) + '...' }
+        Add-UiLine (Join-LeftRight @('f', ('{0,2}  ' -f ($i + 1)), 'h', $name) @('m', $right) $w)
+        if ($it.Loaded) { Add-UiLine @('y', '    ! sesion abierta, se cierra') }
         Write-Log ("[{0}] {1} | {2} | {3} | {4} | {5} | ultimo uso {6}" -f ($i + 1), $it.Label, $it.Kind, $it.Sid, $it.Path, (Format-Size $it.Bytes), $last)
     }
+    Add-UiLine @('f', '')
+    foreach ($k in $Found.Kept) { Write-UiOk 'se queda' $k; Write-Log "Se queda: $k" }
 }
 #endregion
 
 # Simulacion: lo que hay, sin preguntar nada
 if ($Simular) {
-    Write-Host ''
-    Write-UiNote 'localizando cuentas y perfiles...'
+    Set-UiStep 'usuarios'
     Show-Accounts (Find-Accounts)
     Show-TracePreview
     $dl = @(Get-DomainList)
-    Write-Host ''
+    Set-UiStep 'nombre y dominio'
     Write-UiOk 'nombre del equipo' $env:COMPUTERNAME
     Write-UiOk 'dominio' $(if ($curDomain) { $curDomain } else { 'sin dominio' })
     Write-UiNote "sedes en Dominios.txt: $(if ($dl.Count) { ($dl | ForEach-Object { "$($_.Name) ($($_.Domain))" }) -join ', ' } else { 'no encontrado (el dominio se escribiria a mano)' })"
-    Write-Host ''
     Say "Simulacion: no se ha cambiado nada. Informe: $Script:LogFile" 'OK'
     Save-ReportCopy
     exit 10
@@ -1061,15 +1171,14 @@ if ($Si) {
     $acts = @(1) + @(if ($NuevoNombre) { 2 })
 } else {
     if ([Console]::IsInputRedirected) { Say "Sin consola para preguntar y sin -Si: no se cambia nada.$(Get-StateNote)" 'WARN'; exit 5 }
-    Write-UiRule 'que hago'
-    Write-UiOption '1' 'borrar cuentas y perfiles de usuarios anteriores' 'y su rastro: cache, certificados, credenciales'
-    Write-UiOption '2' 'cambiar el nombre del equipo' "(ahora $env:COMPUTERNAME)"
-    Write-UiOption '3' 'cambiar de dominio' "(ahora $(if ($curDomain) { $curDomain } else { 'sin dominio' }))"
+    Write-UiOption '1' 'borrar usuarios y su rastro'
+    Write-UiOption '2' 'cambiar el nombre' $env:COMPUTERNAME
+    Write-UiOption '3' 'cambiar de dominio' $(if ($curDomain) { $curDomain } else { 'sin dominio' })
     Write-UiOption '0' 'salir'
     $pre = @(if ($NuevoNombre) { 2 }) + @(if ($Dominio) { 3 })
     $sel = $null
     while ($null -eq $sel) {
-        $txt = Read-UiText 'una o varias (p. ej. 1 o 1,2,3)'
+        $txt = Read-UiText 'una o varias, por ejemplo 1 o 1,2'
         if (-not $txt) { continue }   # Enter suelto (o una tecla que llego antes): se vuelve a preguntar
         if ($txt -eq '0') { Say "Salir: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
         $sel = ConvertFrom-Selection $txt 3
@@ -1078,26 +1187,29 @@ if ($Si) {
     $acts = @(@($sel) + $pre | Sort-Object -Unique)
 }
 Write-Log "Acciones: $($acts -join ',')"
+$Script:Ui.Steps = @(if (-not $Si) { 'acciones' }) + @(if ($acts -contains 1) { 'usuarios' }) + @(if ($acts -contains 2) { 'nombre' }) + @(if ($acts -contains 3) { 'dominio' }) +
+    @(if ($acts -contains 1) { 'borrar', 'rastro' }) + @(if ($acts -contains 2 -or $acts -contains 3) { 'aplicar' }) + 'comprobar'
+Set-UiSummary 'acciones' (@(@('borrar usuarios', 'nombre', 'dominio') | Where-Object { $acts -contains ([Array]::IndexOf(@('borrar usuarios', 'nombre', 'dominio'), $_) + 1) }) -join ', ')
 
 # 1a) Cuentas y perfiles
 $toDelete = @()
 $items = @()
 $opt = ''
 if ($acts -contains 1) {
-    Write-Host ''
-    Write-UiNote 'localizando cuentas y perfiles...'
+    Set-UiStep 'usuarios'
     $found = Find-Accounts
     Show-Accounts $found
     if ($Script:TrustBroken) { Say 'El equipo ha perdido la relacion de confianza con el dominio (no resuelve algunas cuentas de dominio). Se puede borrar igual; para arreglarla: opcion 3 (volver a unirlo) o Test-ComputerSecureChannel -Repair -Credential DOMINIO\usuario.' 'WARN' }
     $items = @($found.Items)
+    Set-UiSummary 'usuarios' 'no habia ninguno'
     if ($items.Count) {
         if ($Si) {
             $chosen = @(0..($items.Count - 1))
         } else {
-            Write-Host ''
-            Write-UiOption '1' 'borrar todo lo de la lista'
-            Write-UiOption '2' 'elegir que borrar'
-            Write-UiOption '0' 'nada'
+            Add-UiLine @('f', '')
+            Write-UiOption '1' 'borrar todos'
+            Write-UiOption '2' 'elegir'
+            Write-UiOption '0' 'ninguno'
             while ($opt -notin '0', '1', '2') { $opt = Read-UiText 'opcion'; if ($opt -and $opt -notin '0', '1', '2') { Write-UiWarn 'escribe 1, 2 o 0' } }
             $chosen = @()
             if ($opt -eq '1') { $chosen = @(0..($items.Count - 1)) }
@@ -1113,6 +1225,8 @@ if ($acts -contains 1) {
             }
         }
         $toDelete = @($chosen | ForEach-Object { $items[$_] })
+        $tb = 0.0; foreach ($d in $toDelete) { if ($d.Bytes -gt 0) { $tb += $d.Bytes } }
+        Set-UiSummary 'usuarios' "$($toDelete.Count) de $($items.Count), $(Format-Size $tb)"
         Write-Log "Cuentas: opcion $opt | elegidos: $((@($chosen | ForEach-Object { $_ + 1 })) -join ',')"
     }
 }
@@ -1124,7 +1238,7 @@ if ($acts -contains 2) {
         $newName = Resolve-NewComputerName $NuevoNombre $env:COMPUTERNAME
         if ($null -eq $newName) { Say "Nombre nuevo no valido: '$NuevoNombre' (max. 15 letras, numeros o guion)." 'ERROR'; exit 2 }
     } else {
-        Write-UiRule 'nombre del equipo'
+        Set-UiStep 'nombre'
         $hint = if ($env:COMPUTERNAME -match '^([A-Za-z0-9]+)-') { "; sin guion se queda el prefijo: JuanPerez = $($matches[1])-JuanPerez" } else { '' }
         Write-UiNote "Enter = dejar $env:COMPUTERNAME$hint (max. 15 caracteres)"
         $newName = $null
@@ -1134,13 +1248,15 @@ if ($acts -contains 2) {
         }
     }
     if ($newName -ieq $env:COMPUTERNAME) { $newName = '' }
+    Set-UiSummary 'nombre' $(if ($newName) { $newName } else { 'sin cambio' })
 }
 
 # 1c) Dominio
 $targetDomain = $null      # $null = no cambiar; 'no' = sacarlo a grupo de trabajo; si no, el dominio
 $joinCred = $null; $unjoinCred = $null
 if ($acts -contains 3) {
-    Write-UiRule 'dominio'
+    Set-UiStep 'dominio'
+    Set-UiSummary 'dominio' 'sin cambio'
     if (-not $sessionIsLocal) {
         Say "Para cambiar de dominio entra con el Administrador local: con la sesion de $($me.Name), al salir del dominio no se podria volver a entrar. Se omite." 'WARN'
     } else {
@@ -1163,6 +1279,7 @@ if ($acts -contains 3) {
         elseif ($ans -ne 'no' -and $ans -eq $curDomain) { Write-UiNote "ya esta en $curDomain`: no se cambia" }
         else {
             $targetDomain = $ans
+            Set-UiSummary 'dominio' $(if ($ans -eq 'no') { 'sin dominio' } else { $ans })
             if ($targetDomain -ne 'no') { $joinCred = Read-DomainCredential $targetDomain '(con permiso para unir equipos)' }
             if ($curDomain) {
                 if ($targetDomain -eq 'no') { $unjoinCred = Read-DomainCredential $curDomain '(con permiso para sacar el equipo)' }
@@ -1187,26 +1304,26 @@ if ($newName -and $curDomain -and -not $targetDomain) {
 }
 
 # 2) Plan
-Write-UiRule 'plan'
 Write-Log '== PLAN =='
+$doTrace = [bool]$toDelete.Count -or ($acts -contains 1 -and -not @($items).Count)   # sin nadie que borrar tambien limpia el rastro; si se ha elegido "ninguno", no
+$needYes = -not $Si -and (($opt -eq '2' -and $toDelete.Count) -or ($doTrace -and -not $toDelete.Count) -or $targetDomain)
+if ($needYes) { Set-UiStep 'revisar'; Set-UiSummary 'revisar' 'confirmado' }
 $totalBytes = 0
 foreach ($d in $toDelete) {
-    Write-Host "    - borrar $($d.Label)  ($($d.Kind))" -ForegroundColor Yellow
+    if ($needYes) { Add-UiLine (Join-LeftRight @('h', "$($d.Label)") @('m', (Format-Size $d.Bytes)) ((Get-UiWidth) - 6)) }
     Write-Log "Borrar: $($d.Label) | $($d.Kind) | $($d.Path)"
     if ($d.Bytes -gt 0) { $totalBytes += $d.Bytes }
 }
-if ($acts -contains 1 -and -not $toDelete.Count) { Write-UiNote 'no se borra ninguna cuenta ni perfil' }
-if ($toDelete.Count) { Write-UiOk 'se libera aprox.' (Format-Size $totalBytes) }
-# La 1 es todo en uno: sin nada que borrar en la lista tambien limpia el rastro (no si se ha elegido no borrar nada)
-$doTrace = [bool]$toDelete.Count -or ($acts -contains 1 -and -not @($items).Count)
-if ($doTrace) { Show-TracePreview }
-if ($newName) { Write-UiOk 'nombre del equipo' "$env:COMPUTERNAME -> $newName (al reiniciar)"; Write-Log "Renombrar: $env:COMPUTERNAME -> $newName" }
+if (-not $doTrace) { $Script:Ui.Steps = @($Script:Ui.Steps | Where-Object { $_ -notin 'borrar', 'rastro' }) }
+elseif (-not $toDelete.Count) { $Script:Ui.Steps = @($Script:Ui.Steps | Where-Object { $_ -ne 'borrar' }) }
+if ($doTrace -and ($needYes -or -not $Script:Ui.Live)) { if ($needYes) { Add-UiLine @('f', '') }; Show-TracePreview }
+if ($newName) { if ($needYes) { Write-UiOk 'nombre' "$env:COMPUTERNAME -> $newName" }; Write-Log "Renombrar: $env:COMPUTERNAME -> $newName" }
 if ($targetDomain) {
     $dTxt = if ($targetDomain -eq 'no') { "$curDomain -> sin dominio (WORKGROUP)" } elseif ($curDomain) { "$curDomain -> $targetDomain" } else { "sin dominio -> $targetDomain" }
-    Write-UiOk 'dominio' "$dTxt (al reiniciar)"; Write-Log "Dominio: $dTxt | usuario $(if ($joinCred) { $joinCred.UserName }) | saca $(if ($unjoinCred) { $unjoinCred.UserName })"
+    Write-UiOk 'dominio' $dTxt; Write-Log "Dominio: $dTxt | usuario $(if ($joinCred) { $joinCred.UserName }) | saca $(if ($unjoinCred) { $unjoinCred.UserName })"
 }
 if (-not $toDelete.Count -and -not $doTrace -and -not $newName -and -not $targetDomain) {
-    Write-Host ''
+    Set-UiStep 'comprobar'
     if ($Script:Unhandled) { Say "RESULTADO: FALLO. Hubo $($Script:Unhandled) error(es) no previsto(s): mira el informe." 'ERROR'; Say "Informe: $Script:LogFile"; Save-ReportCopy; exit 1 }
     if ($ownTask -and $acts -contains 1 -and -not $Simular) {
         # Se ha decidido sobre las cuentas y no se borra ninguna: tampoco las de la pasada anterior
@@ -1222,13 +1339,12 @@ if (-not $toDelete.Count -and -not $doTrace -and -not $newName -and -not $target
 }
 
 # Confirmacion: no hace falta con "1 = todo" solo; con eleccion a mano o cambio de dominio, SI escrito
-if (-not $Si -and (($opt -eq '2' -and $toDelete.Count) -or ($doTrace -and -not $toDelete.Count) -or $targetDomain)) {
-    Write-Host ''
-    if ($doTrace) { Write-Host '  Lo borrado no se puede recuperar.' -ForegroundColor Red }
-    if ((Read-UiText 'escribe SI para aplicar lo de arriba (otra cosa cancela)') -cne 'SI') { Say "Cancelado: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
+if ($needYes) {
+    if ($doTrace) { Add-UiLine @('f', ''); Add-UiLine @('h', 'lo borrado no se puede recuperar') }
+    if ((Read-UiText 'escribe SI para seguir, otra cosa cancela') -ine 'SI') { Say "Cancelado: no se ha cambiado nada.$(Get-StateNote)" 'WARN'; exit 5 }
 }
 Write-Log 'Confirmado'
-Write-UiRule 'aplicando'
+if ($toDelete.Count) { Set-UiStep 'borrar' }
 
 $errors  = New-Object System.Collections.Generic.List[string]
 $skipped = New-Object System.Collections.Generic.List[string]
@@ -1246,10 +1362,10 @@ Write-DesktopLog 'EN CURSO (si sigue asi, se corto a medias)' @(@('', 'POR BORRA
 # 3a) Cerrar las sesiones de los usuarios que se borran
 $loaded = @($toDelete | Where-Object Loaded)
 if ($loaded.Count) {
-    Write-UiNote 'cerrando las sesiones abiertas de esos usuarios...'
+    Set-UiDyn @(, @('m', 'cerrando sus sesiones'))
     foreach ($s in @(Get-OtherSessions)) {
         if (@($loaded | Where-Object { ($_.Label -split '\\')[-1] -ieq $s.User -or ($_.Path -and (Split-Path $_.Path -Leaf) -ieq $s.User) }).Count) {
-            & logoff.exe $s.Id 2>$null; Say "Sesion de $($s.User) cerrada (id $($s.Id))" 'OK'
+            & logoff.exe $s.Id 2>$null; Write-Log "Sesion de $($s.User) cerrada (id $($s.Id))" 'OK'
         }
     }
     $ls = @($loaded | ForEach-Object { $_.Sid })
@@ -1258,10 +1374,9 @@ if ($loaded.Count) {
     $sw0 = [Diagnostics.Stopwatch]::StartNew()
     while ($sw0.Elapsed.TotalSeconds -lt 90) {
         if (-not @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.Loaded -and $ls -contains $_.SID }).Count) { break }
-        if ($Script:CanAnimate) { Write-Host ("`r  esperando a que Windows suelte el perfil... {0,2} s de 90 " -f [int]$sw0.Elapsed.TotalSeconds) -NoNewline -ForegroundColor DarkGray }
+        Set-UiDyn @(, @('m', "esperando a que Windows suelte el perfil, $([int]$sw0.Elapsed.TotalSeconds) s de 90"))
         Start-Sleep -Seconds 2
     }
-    Clear-ProgressLine
     Write-Log "Espera a que se suelten los perfiles: $([int]$sw0.Elapsed.TotalSeconds) s"
 }
 
@@ -1278,6 +1393,29 @@ foreach ($b in @(Get-ChildItem $plKey -ErrorAction SilentlyContinue | Where-Obje
 $weights = @($toDelete | ForEach-Object { [Math]::Max([double]$_.Bytes, 0.0) + 64MB })   # +64 MB: lo que no ocupa tambien avanza
 $total = 0.0; foreach ($w in $weights) { $total += $w }
 $drive = New-Object IO.DriveInfo $env:SystemDrive
+$marks = @{}   # indice -> estado y segundos de lo ya hecho
+function Show-DeleteStep([int]$Now, [double]$Freed, [double]$Frac, [double]$Eta, [int]$Tick) {
+    # Lista con lo hecho, lo actual y lo que falta (como mucho 12 lineas) y la barra. No toca nada: solo dibuja
+    if (-not $Script:Ui.Live) { return }
+    $w = (Get-UiWidth) - 6; $dyn = @()
+    $from = [Math]::Max(0, [Math]::Min($Now - 5, $toDelete.Count - 12))
+    for ($i = $from; $i -lt [Math]::Min($toDelete.Count, $from + 12); $i++) {
+        $d = $toDelete[$i]; $size = Format-Size $d.Bytes
+        if ($marks.ContainsKey($i)) {
+            $k = $marks[$i]
+            $c = if ($k.Status -eq 'ok') { 'a' } elseif ($k.Status -eq 'loaded') { 'y' } else { 'h' }
+            $note = if ($k.Status -eq 'ok') { '' } elseif ($k.Status -eq 'loaded') { '  en uso, se borra al reiniciar' } else { '  no se pudo borrar entero' }
+            $dyn += , (Join-LeftRight @($c, "$($Script:Sq) ", 'm', "$($d.Label)", $c, $note) @('m', ('{0}  {1,6}' -f $size, "$([int]$k.Secs) s")) $w)
+        } elseif ($i -eq $Now) {
+            $part = if ($d.Bytes -gt 0) { "$(Format-Size ([Math]::Min($Freed, [double]$d.Bytes))) de $size" } else { $size }
+            $dyn += , (Join-LeftRight @('a', "$($Script:Spin[$Tick % 4]) ", 'h', "$($d.Label)") @('f', $part) $w)
+        } else { $dyn += , (Join-LeftRight @('d', "$($Script:Sqo) ", 'f', "$($d.Label)") @('m', $size) $w) }
+    }
+    $tail = if ($Frac -ge 1) { '' } elseif ($Eta -lt 0) { '   calculando' } else { "   quedan $(Format-Eta $Eta)" }
+    $dyn += , @('f', '')
+    $dyn += , ((Get-UiBar $Frac 46) + @('f', (' {0,3:N0} %' -f ($Frac * 100)), 'm', $tail))
+    Set-UiDyn $dyn
+}
 $doneW = 0.0; $tick = 0
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Write-Log "Borrado: $($toDelete.Count) elementos, $(Format-Size $total) estimados"
@@ -1289,14 +1427,14 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
     $secs0 = $sw.Elapsed.TotalSeconds
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script:DeleteWorker).AddArgument($d.Kind).AddArgument("$($d.Sid)").AddArgument("$($d.Path)").AddArgument($localSid).AddArgument($plKey)
-    $async = $ps.BeginInvoke()   # no $h: PowerShell no distingue mayusculas y $H es el simbolo de los titulos
+    $async = $ps.BeginInvoke()
     while (-not $async.IsCompleted) {
         $freed = [Math]::Max(0.0, [double]$drive.TotalFreeSpace - $free0)
         $frac = ($doneW + [Math]::Min($freed, [double]$weights[$n] * 0.97)) / $total
         $secs = $sw.Elapsed.TotalSeconds
         $eta = if ($secs -ge 3 -and $frac -gt 0.02) { $secs * (1 - $frac) / $frac } else { -1 }
-        Write-ProgressLine $frac $eta "$($d.Label) ($($n + 1) de $($toDelete.Count))" $tick
-        $tick++; Start-Sleep -Milliseconds 150
+        Show-DeleteStep $n $freed $frac $eta $tick
+        $tick++; Start-Sleep -Milliseconds 250
     }
     $res = $null
     try { $out = $ps.EndInvoke($async); if ($out.Count) { $res = $out[0] } } catch { Write-Log "$($d.Label): $($_.Exception.Message)" 'ERROR' }
@@ -1306,7 +1444,8 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
     foreach ($note in $res.Notes) { Write-Log "$($d.Label): $note" 'WARN' }
     $info.Secs = $sw.Elapsed.TotalSeconds - $secs0; $info.Notes = @($res.Notes)
     $doneW += $weights[$n]
-    Clear-ProgressLine
+    $marks[$n] = @{ Status = $res.Status; Secs = $info.Secs }
+    Show-DeleteStep ($n + 1) 0 ($doneW / $total) -1 0
     switch ($res.Status) {
         'loaded' {
             $skipped.Add($d.Sid)
@@ -1315,15 +1454,15 @@ for ($n = 0; $n -lt $toDelete.Count; $n++) {
                 try { Disable-LocalUser -SID $localSid -ErrorAction Stop; Write-Log "$($d.Label): cuenta local desactivada hasta el borrado" }
                 catch { Write-Log "$($d.Label): no se pudo desactivar la cuenta local: $($_.Exception.Message)" 'ERROR'; $errors.Add($d.Label) }
             }
-            Say "$($d.Label): el perfil sigue en uso; no se borra todavia$(if ($localSid) { ' (cuenta desactivada)' })." 'WARN'
+            $t = "$($d.Label): el perfil sigue en uso; no se borra todavia$(if ($localSid) { ' (cuenta desactivada)' })."
+            if ($Script:Ui.Live) { Write-Log $t 'WARN' } else { Say $t 'WARN' }
         }
         'error'  { $errors.Add($d.Label); Say "$($d.Label): no se pudo borrar entero ($($res.Notes -join '; '))" 'ERROR' }
-        default  { Say "$($d.Label): borrado ($($d.Kind)$(if ($d.Bytes -gt 0) { ', ' + (Format-Size $d.Bytes) }))" 'OK' }
+        default  { $t = "$($d.Label): borrado ($($d.Kind)$(if ($d.Bytes -gt 0) { ', ' + (Format-Size $d.Bytes) }))"; if ($Script:Ui.Live) { Write-Log $t 'OK' } else { Say $t 'OK' } }
     }
 }
 if ($toDelete.Count) {
-    Write-ProgressLine 1 0 "hecho en $(Format-Eta $sw.Elapsed.TotalSeconds)" 0
-    if ($Script:CanAnimate) { Write-Host '' }
+    Set-UiSummary 'borrar' "$($toDelete.Count - $skipped.Count - $errors.Count) de $($toDelete.Count) en $(Format-Eta $sw.Elapsed.TotalSeconds)$(if ($skipped.Count) { ", $($skipped.Count) al reiniciar" })"
     Write-Log "Borrado terminado en $([int]$sw.Elapsed.TotalSeconds) s"
 }
 
@@ -1341,16 +1480,19 @@ if ($delSids.Count) {
 # 3d-ter) Rastro fuera de los perfiles y acta. Antes del dominio y de programar lo pendiente (que reutiliza la copia)
 $traceRows = @(); $acta = $null
 if ($doTrace) {
-    Write-UiRule 'rastro en el equipo'
+    Set-UiStep 'rastro'
+    Set-UiDyn @(, @('a', "$($Script:Spin[0]) preparando"))
+    $swT = [Diagnostics.Stopwatch]::StartNew()
     $goneSids = @($delSids | Where-Object { $skipped -notcontains $_ })
     $traceRows = @(Invoke-TraceAsSystem $goneSids (@($skipped) + @($ownPending)))
-    foreach ($r in $traceRows) {
-        $t = "$($r.Area): $($r.Detail)"
+    Set-UiSummary 'rastro' "$(@($traceRows | Where-Object Status -eq 'BORRADO').Count) areas limpiadas en $(Format-Eta $swT.Elapsed.TotalSeconds)"
+    foreach ($r in @($traceRows | Where-Object { -not $Script:Ui.Live })) {
+        $t = "$("$($r.Area)".TrimEnd(':')): $($r.Detail)"
         switch ($r.Status) {
-            'FALLO'   { Write-Host "  x $t" -ForegroundColor Red }
+            'FALLO'   { Write-SegPlain @('h', "  x $t") }
             'REVISAR' { Write-UiWarn $t }
             'OMITIDO' { Write-UiWarn $t }
-            'BORRADO' { Write-Host "  + $t" -ForegroundColor Green }
+            'BORRADO' { Add-UiText 'a' $t '+ ' }
             default   { Write-UiNote "$t$(if ($r.Status -eq 'AL REINICIAR') { ' (al reiniciar)' })" }
         }
     }
@@ -1378,7 +1520,7 @@ if ($acts -contains 1) {
     if ($pendAll.Count) {
         $names = @($toDelete | Where-Object { $skipped -contains $_.Sid } | ForEach-Object { $_.Label }) -join ', '
         $pendingTask = Set-PendingTask $pendAll
-        if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion (informe aparte en $logDir)." 'WARN' }
+        if ($pendingTask) { Say "$($names): seguia en uso; se borra solo al reiniciar, antes de que nadie inicie sesion" 'WARN' }
         else { Say "$($names): no se pudo programar el borrado al reiniciar; reinicia y vuelve a lanzarlo." 'ERROR' }
     } elseif ($ownTask) {
         Unregister-ScheduledTask -TaskPath '\' -TaskName $Script:PendingTaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -1391,6 +1533,7 @@ if ($acts -contains 1) {
 
 # 3e) Dominio y nombre: lo ultimo (como en NodeDeploy). Con los dos a la vez, en un solo paso.
 $renameOk = $true; $domainOk = $true
+if ($newName -or $targetDomain) { Set-UiStep 'aplicar'; Set-UiSummary 'aplicar' 'al reiniciar' }
 if ($targetDomain -and $targetDomain -ne 'no') {
     # Si la red acaba de cambiar, el dominio tarda unos segundos en resolver (igual que Finalize.ps1)
     for ($i = 0; $i -lt 18 -and -not (Resolve-DnsName -Name $targetDomain -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 5 }
@@ -1422,7 +1565,7 @@ if ($targetDomain -and $targetDomain -ne 'no') {
 }
 
 # 4) Verificacion: se relee el estado real
-Write-UiRule 'verificacion'
+Set-UiStep 'comprobar'
 $after = @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue)
 $vfail = New-Object System.Collections.Generic.List[string]
 foreach ($d in $toDelete) {
@@ -1448,22 +1591,35 @@ if ($targetDomain -and $domainOk) {
 }
 foreach ($v in $vfail) { Say $v 'ERROR' }
 $freeAfter = [double](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
-Write-Host ''
-if ($acts -contains 1) {
-    Write-UiOk 'borrado' "$($toDelete.Count - $skipped.Count - $errors.Count) de $($toDelete.Count)"
-    Write-UiOk 'espacio liberado' (Format-Size ([Math]::Max(0.0, $freeAfter - $freeBefore)))
-}
-if ($acta) { Write-UiOk 'rastro' $acta.Verdict; Write-UiOk 'acta' $acta.File }
-if ($newName) { Write-UiOk 'nombre del equipo' $(if ($renameOk) { "$newName al reiniciar" } else { "sigue $env:COMPUTERNAME" }) }
-if ($targetDomain) { Write-UiOk 'dominio' $(if (-not $domainOk) { "sigue $(if ($curDomain) { $curDomain } else { 'sin dominio' })" } elseif ($targetDomain -eq 'no') { 'sin dominio al reiniciar' } else { "$targetDomain al reiniciar" }) }
+$live = $Script:Ui.Live
 Write-Log "Libre en C: antes $(Format-Size $freeBefore), despues $(Format-Size $freeAfter)"
 $restOk = (-not $vfail.Count) -and (-not $errors.Count) -and $renameOk -and $domainOk -and (-not $Script:Unhandled) -and (-not @($traceRows | Where-Object Status -eq 'FALLO').Count)
 $ok = $restOk -and (-not $pendAll.Count)
 $pendOnly = $restOk -and $pendAll.Count -and $pendingTask
-if ($ok) { Say 'RESULTADO: OK, verificado. El usuario nuevo entra con su cuenta y Windows le crea un perfil limpio.' 'OK' }
-elseif ($pendOnly) { Say 'RESULTADO: PENDIENTE DE REINICIO. Lo que seguia en uso se borra solo al arrancar; despues el equipo queda listo.' 'OK' }
-else {
-    Say 'RESULTADO: PARCIAL. Revisa los avisos; tras reiniciar se puede volver a lanzar.' 'WARN'
+$verdictLine = if ($ok) { 'RESULTADO: OK, verificado. El usuario nuevo entra con su cuenta y Windows le crea un perfil limpio.' }
+    elseif ($pendOnly) { 'RESULTADO: PENDIENTE DE REINICIO. Lo que seguia en uso se borra solo al arrancar; despues el equipo queda listo.' }
+    else { 'RESULTADO: PARCIAL. Revisa los avisos; tras reiniciar se puede volver a lanzar.' }
+if ($live) {
+    Write-Log $verdictLine $(if ($ok -or $pendOnly) { 'OK' } else { 'WARN' })
+    if ($ok) { Add-UiLine @('a', $(if ($doTrace -and $toDelete.Count -eq @($items).Count) { 'equipo limpio, comprobado' } elseif ($doTrace) { 'borrado lo elegido, comprobado' } else { 'hecho, comprobado' })) }
+    elseif ($pendOnly) { Add-UiLine @('y', 'falta reiniciar: lo que estaba en uso se borra al arrancar') }
+    else { Add-UiLine @('h', 'con fallos, mira el log') }
+    Add-UiLine @('f', '')
+} else { Say $verdictLine $(if ($ok -or $pendOnly) { 'OK' } else { 'WARN' }) }
+if ($acts -contains 1) {
+    Write-UiOk 'usuarios borrados' "$($toDelete.Count - $skipped.Count - $errors.Count) de $($toDelete.Count)"
+    Write-UiOk 'espacio liberado' (Format-Size ([Math]::Max(0.0, $freeAfter - $freeBefore)))
+}
+Write-UiOk 'duracion' (Format-Eta $swAll.Elapsed.TotalSeconds)
+if ($newName) { Write-UiOk 'nombre' $(if ($renameOk) { "$newName al reiniciar" } else { "sigue $env:COMPUTERNAME" }) }
+if ($targetDomain) { Write-UiOk 'dominio' $(if (-not $domainOk) { "sigue $(if ($curDomain) { $curDomain } else { 'sin dominio' })" } elseif ($targetDomain -eq 'no') { 'sin dominio al reiniciar' } else { "$targetDomain al reiniciar" }) }
+if (-not $live -and $acta) { Write-UiOk 'rastro' $acta.Verdict; Write-UiOk 'acta' $acta.File }
+if ($live) {
+    foreach ($r in @($traceRows | Where-Object Status -eq 'FALLO')) { $Script:Ui.Alerts.Add("$($r.Area): $($r.Detail)") }
+    $see = @($traceRows | Where-Object Status -in 'REVISAR', 'OMITIDO')
+    if ($see.Count) { Add-UiLine @('f', ''); foreach ($r in $see) { $t = "$("$($r.Area)".TrimEnd(':')): $($r.Detail)"; if ($t.Length -gt 150) { $t = $t.Substring(0, 147) + '...' }; Write-UiWarn $t } }
+}
+if (-not ($ok -or $pendOnly)) {
     # Para diagnosticar: todos los errores de PowerShell de esta ejecucion (los esperados incluidos), al informe
     Write-Log "== ERRORES DE POWERSHELL ($($Error.Count), los 50 ultimos) =="
     $ne = 0
@@ -1489,7 +1645,7 @@ if ($toDelete.Count) {
     for ($n = 0; $n -lt $toDelete.Count; $n++) {
         $d = $toDelete[$n]; $info = $itemInfo[$n]
         $m = if ($d.Sid -and $skipped -contains $d.Sid) { '[..]' } elseif ($errors -contains $d.Label -or @($vfail | Where-Object { $_.StartsWith("$($d.Label):") }).Count) { '[X]' } else { '[OK]' }
-        $b.Add(('{0,-6}{1,-34}{2,10}{3,8}' -f $m, $d.Label, $(if ($d.Bytes -gt 0) { Format-Size $d.Bytes } else { '' }), "$([Math]::Round($info.Secs, 1)) s"))
+        $b.Add(('{0,-6}{1,-34}{2,10}{3,8}' -f $m, $d.Label, $(if ($d.Bytes -gt 0) { Format-Size $d.Bytes } else { '' }), "$([Math]::Round($info.Secs, 1)) s".Replace('.', ',')))
         $b.Add("      $($d.Kind)$(if ($d.Path) { " | $($d.Path)" })")
         if ($d.Sid) { $b.Add("      $($d.Sid)") }
         foreach ($c in $info.Certs) { $b.Add("      certificado: $c") }
@@ -1501,9 +1657,10 @@ if ($traceRows.Count) { $b.Add(''); $b.Add('RASTRO EN EL EQUIPO'); foreach ($x i
 $b.Add(''); $b.Add("Acta e informe completo: $logDir")
 Write-DesktopLog $verdict $b.ToArray()
 if ($Script:DesktopLog) {
-    Write-UiOk 'log en el escritorio' $Script:DesktopLog
+    if ($live) { Add-UiLine @('f', '') }
+    Write-UiOk 'log en el escritorio' $(if ($live) { Split-Path $Script:DesktopLog -Leaf } else { $Script:DesktopLog })
     if ($pendOnly) { try { Set-Content -LiteralPath (Join-Path $logDir 'escritorio.ruta') -Value $Script:DesktopLog -Encoding UTF8 -ErrorAction Stop } catch {} }
 }
-Say "Informe: $Script:LogFile"
+if ($live -and $Script:DesktopLog) { Write-Log "Informe: $Script:LogFile" } else { Say "Informe: $Script:LogFile" }
 Save-ReportCopy
 if ($ok) { exit 0 } elseif ($pendOnly) { exit 3 } else { exit 1 }

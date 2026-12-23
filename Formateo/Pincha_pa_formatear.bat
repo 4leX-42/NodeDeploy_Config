@@ -45,12 +45,7 @@ if defined EXTRA (
     echo !EXTRA! | findstr /i /c:"-SinReinicio" >nul && set "NOREBOOT=1"
 )
 
-echo.
-echo ============================================================
-echo   NodeDeploy - Formateo %SIM% %EXTRA%
-echo   Equipo: %COMPUTERNAME%   Usuario: %USERNAME%
-echo   Fecha: %DATE% %TIME%
-echo ============================================================
+title Formateo
 
 REM ---- Admin (si no, relanza con UAC conservando los argumentos) ----
 net session >nul 2>&1
@@ -73,27 +68,13 @@ if not exist "%PS1%" (
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -StatePath "%STATE_DIR%" %SIM% %EXTRA%
 set "RC=!ERRORLEVEL!"
 
-echo.
-echo ============================================================
-if "!RC!"=="0" (
-    echo   RESULT: SUCCESS   exit=0
-) else if "!RC!"=="3" (
-    echo   RESULT: PENDIENTE DE REINICIO   exit=3   Lo que seguia en uso se borra solo al arrancar.
-) else if "!RC!"=="10" (
-    echo   RESULT: SIMULACION   exit=10   ^(no se ha cambiado nada^)
-) else if "!RC!"=="5" (
-    echo   RESULT: SIN CAMBIOS   exit=5   ^(cancelado o nada que hacer^)
-) else if "!RC!"=="1" (
-    echo   RESULT: PARTIAL   exit=1   Revisa los avisos; tras reiniciar se puede relanzar.
-) else if "!RC!"=="4" (
-    echo   RESULT: ADMIN REQUIRED   exit=4
-) else (
-    echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
-)
-echo   Informe y acta: %ProgramFiles%\NodeDeploy\Formateo\informes\   ^(guarda el acta fuera del equipo^)
-if "!RC!"=="0" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
-if "!RC!"=="3" echo   Si esta carpeta esta en el escritorio, se borra sola al terminar.
-echo ============================================================
+if "!RC!"=="1" echo   RESULT: PARTIAL   exit=1
+if "!RC!"=="2" echo   RESULT: FAIL   exit=2
+if "!RC!"=="3" echo   RESULT: PENDIENTE DE REINICIO   exit=3
+if "!RC!"=="4" echo   RESULT: ADMIN REQUIRED   exit=4
+if "!RC!"=="5" echo   RESULT: SIN CAMBIOS   exit=5
+if !RC! GTR 5 if not "!RC!"=="10" echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
+if !RC! LSS 0 echo   RESULT: FAIL   exit=!RC!   El motivo esta arriba.
 
 REM ---- Si algo fallo: abre el informe en el Bloc de notas (queda en Program Files y en informes\) ----
 if "!RC!"=="1" call :OPEN_LOG
@@ -102,8 +83,7 @@ if not "!RC!"=="0" if not "!RC!"=="1" if not "!RC!"=="3" if not "!RC!"=="5" if n
 REM ---- Reinicio: si quedo todo bien (0) o solo falta lo que se borra al arrancar (3) ----
 if not "!RC!"=="0" if not "!RC!"=="3" goto :END
 if "!NOREBOOT!"=="1" goto :OK_END
-echo.
-echo [STEP] Reinicio en 15 s. Para cancelarlo: shutdown /a
+echo   reinicio en 15 s   para pararlo: shutdown /a
 shutdown /r /t 15 /c "NodeDeploy: formateado. Reinicio en 15 s. Para cancelar: shutdown /a" >nul 2>&1
 set "SD_RC=!ERRORLEVEL!"
 if "!SD_RC!"=="1190" (
