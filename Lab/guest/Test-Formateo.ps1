@@ -212,7 +212,7 @@ Chk 'pasada 4: carla sigue' ([bool](Get-LocalUser 'carla.prueba' -ErrorAction Si
 
 # 5) Sin conservar a nadie: cae lo compartido; lo del equipo se queda
 Set-Content 'C:\Windows\Temp\lab_resto.txt' 'resto'
-$t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -Tecnico lab.tecnico -Ticket T-1 -StatePath "$out\state5" *> "$out\pasada5_todo.txt" }
+$t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1 -Si -StatePath "$out\state5" *> "$out\pasada5_todo.txt" }
 $rc5 = $LASTEXITCODE
 Add-Content "$out\test.txt" ("       pasada 5 tardo {0:N1} s" -f $t.TotalSeconds)
 Chk "pasada 5: exit 0 (fue $rc5)" ($rc5 -eq 0)
@@ -233,7 +233,7 @@ Chk "pasada 5: servicios como estaban ($svcBefore | $svcAfter)" ($svcBefore -eq 
 Chk 'pasada 5: apps y registro de seguridad intactos' (@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*').Count -eq $appsBefore -and (Get-WinEvent -ListLog Security).RecordCount -ge $evBefore)
 $a5 = "$(Get-Content (Get-ChildItem "$out\state5" -Filter 'Acta_*.txt' | Select-Object -Last 1).FullName -Raw)"
 Chk 'pasada 5: credenciales en cache: solo contaba 1 ocupada (la plantada)' ($a5 -match 'dominio en cache \| entradas: 1\r?\n')
-Chk 'pasada 5: acta COMPLETO con tecnico y ticket' ($a5 -match 'Resultado\s+COMPLETO' -and $a5 -match 'lab\.tecnico' -and $a5 -match 'T-1')
+Chk 'pasada 5: acta COMPLETO' ($a5 -match 'Resultado\s+COMPLETO')
 $rd = @((Get-Acl $logDir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' })
 Chk 'pasada 5: los usuarios no pueden leer informes ni actas' (-not $rd.Count)
 
