@@ -111,7 +111,7 @@ function Set-UiTop([int]$Top) {
     [Threading.Monitor]::Enter($s.SyncRoot)
     try { $u.Top = $Top; Clear-Host; $u.Prev = @(); $s.Show = ($Top -gt 0) } finally { [Threading.Monitor]::Exit($s.SyncRoot) }
 }
-function Clear-Ui { if ($Script:Ui.Top) { Write-Host "$($Script:UiEsc)[$($Script:Ui.Top + 1);1H$($Script:UiEsc)[J" -NoNewline } else { Clear-Host } }
+function Clear-Ui { try { if ($Script:Ui.Top) { Write-Host "$($Script:UiEsc)[$($Script:Ui.Top + 1);1H$($Script:UiEsc)[J" -NoNewline } else { Clear-Host } } catch {} }
 #endregion
 
 function Start-Ui {
@@ -185,7 +185,14 @@ function Write-SegPlain($Seg) {
     for ($i = 1; $i -lt $Seg.Count; $i += 2) { if ("$($Seg[$i])") { Write-Host $Seg[$i] -ForegroundColor $Script:Ui16[$Seg[$i - 1]] -NoNewline } }
     Write-Host ''
 }
-function Update-Ui {
+function Disable-Ui {
+    # Ha fallado el dibujo: se apaga y el script sigue con texto. Lo que habia en el paso se repite para no perder nada
+    $u = $Script:Ui; $u.Live = $false; $u.Hold = $false
+    try { Stop-Logo } catch {}
+    try { Write-Host "$(if ($u.Vt) { "$($Script:UiEsc)[?25h$($Script:UiEsc)[?7h$($Script:UiEsc)[0m" })"; foreach ($b in @($u.Body) + @($u.Dyn)) { Write-Host ('  ' + (-join @(for ($i = 1; $i -lt $b.Count; $i += 2) { $b[$i] }))) } } catch {}
+}
+function Update-Ui { try { Show-UiFrame } catch { Disable-Ui } }
+function Show-UiFrame {
     if (-not $Script:Ui.Live -or $Script:Ui.Hold) { return }
     if ($Script:Ui.Trim) { $room = Get-UiRoom; while ($Script:Ui.Body.Count -gt 1 -and $Script:Ui.Body.Count -gt $room) { $Script:Ui.Body.RemoveAt(0) } }   # Hold: se juntan lineas y se pintan de una vez
     $u = $Script:Ui; $w = Get-UiWidth
