@@ -42,6 +42,7 @@
 | 20 | **v5.5: Adobe desde su punto de instalación administrativa** | Parche ya aplicado: no descomprime ni parchea al instalar (lab: 86 s frente a 111 s). |
 | 21 | **v5.5: PDF24 solo local** + barra de tareas | Claves del manual oficial (sin conversor online, herramientas web, fax ni correo); en el escritorio solo PDF24 Toolbox. Outlook y Teams anclados, sin Microsoft Store. Evaluación: `docs\PDF24_Evaluacion_Seguridad.txt`. |
 | 22 | **v5.5: reinicio automático** (15 s) | Solo con todo verificado; completa la unión al dominio y graba firmware/BIOS. Desde v5.5.2 también sin dominio (`no`) si algo pide reiniciar. |
+| 23 | **v5.8.0: interfaz por pasos** (`Ui.ps1`) | Logo animado, pasos que se pliegan, lista de apps con barra y resumen. Solo en consola de Windows 11 de 60x24 o más; si no, el texto de siempre. El log no cambia. |
 
 ---
 

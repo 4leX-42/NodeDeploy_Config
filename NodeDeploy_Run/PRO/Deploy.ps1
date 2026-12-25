@@ -128,6 +128,9 @@
     (PendingFileRenameOperations). Un Galaxy Book6 con 9 apps nuevas y 71 ficheros pendientes acababa en "Nada pide
     reiniciar" y no reiniciaba nunca; no era cosa de Samsung. Windows Update: los controladores de disco descartados
     (Areca...) se ocultan, para que Windows no los instale despues por su cuenta.
+    v5.8.0: interfaz por pasos con el logo animado (Ui.ps1) en consola de Windows 11: menu de dominios, lista de
+    apps con barra, avisos y resumen. El log completo sigue en logs\ y, con la interfaz, los errores de PowerShell
+    en *_consola.txt. Con salida redirigida, ventana pequena o consola antigua sale el texto de siempre.
 
 .PARAMETER Phase
     full | install | resume -> instala lo pendiente (resume re-detecta y reintenta)
@@ -183,7 +186,7 @@ try {
     $OutputEncoding           = [Text.UTF8Encoding]::new($false)
 } catch {}
 
-$Script:Version       = '5.7.8'
+$Script:Version       = '5.8.0'
 $Script:SessionId     = [guid]::NewGuid().ToString('N').Substring(0,8)
 $Script:StartTime     = Get-Date
 $Script:ScriptDir     = Split-Path -Parent $PSCommandPath
@@ -327,7 +330,9 @@ function Write-Log {
         'DEBUG' { 'DarkGray' }
         default { 'Gray' }
     }
-    if ($Level -ne 'DEBUG' -or $env:NODEDEPLOY_DEBUG -eq '1') {
+    if ($Script:Ui.Live) {
+        if ($Level -notin 'DEBUG', 'STEP') { Save-UiError; Add-UiLog $Level (Protect-Secret $Message) }
+    } elseif ($Level -ne 'DEBUG' -or $env:NODEDEPLOY_DEBUG -eq '1') {
         Write-Host $entry -ForegroundColor $color
     }
 }
@@ -338,6 +343,7 @@ function Write-Step {
     Write-Log $line 'STEP'
     Write-Log $Title 'STEP'
     Write-Log $line 'STEP'
+    if ($Script:Ui.Live) { Set-UiPhase $Title }
 }
 
 function Get-Elapsed { [int]((Get-Date) - $Script:StartTime).TotalSeconds }
@@ -1101,6 +1107,72 @@ $Script:DryRunSeconds = @{
 # Cierre del equipo (Administrador local, usuario estandar, dominio)
 $Script:FinalizePs1 = Join-Path $Script:ScriptDir 'Finalize.ps1'
 if (Test-Path $Script:FinalizePs1) { . $Script:FinalizePs1 }
+# Interfaz por pasos con el logo (Ui.ps1): solo en consola interactiva de Windows 11. Si no, el log de siempre.
+$Script:UiPs1 = Join-Path $Script:ScriptDir 'Ui.ps1'
+$Script:UiPhases = [ordered]@{ 'PRE-CHECKS' = 'comprobar'; 'MCAFEE' = 'comprobar'; 'VERIFICANDO' = 'comprobar'; 'PLAN' = 'comprobar'
+    'OUTLOOK' = 'instalar'; 'INSTALACIONES' = 'instalar'; 'ACTUALIZACIONES' = 'actualizar'; 'WINDOWS UPDATE' = 'actualizar'; 'SAMSUNG' = 'actualizar'
+    'OPTIMIZACION' = 'optimizar'; 'CIERRE' = 'cierre'; 'REPORT' = 'resumen'; 'RESUMEN' = 'resumen' }
+$Script:UiSpin = '|', '/', '-', '\'; $Script:UiTick = 0; $Script:UiLastError = $null
+function Save-UiError {
+    # Con la interfaz no hay transcript (seria la pantalla repintada): los errores de PowerShell van al mismo fichero
+    $new = @(); foreach ($e in @($Error)) { if ([object]::ReferenceEquals($e, $Script:UiLastError)) { break }; $new += $e }
+    if (-not $new.Count) { return }
+    $Script:UiLastError = $Error[0]; [array]::Reverse($new)
+    $txt = foreach ($e in $new) { "$(Get-Date -Format 'HH:mm:ss') $e | $(if ($e.InvocationInfo) { "linea $($e.InvocationInfo.ScriptLineNumber)" })" }
+    Add-Content -LiteralPath ($Script:LogFile -replace '\.log$', '_consola.txt') -Value (Protect-Secret ($txt -join "`r`n")) -Encoding UTF8 -ErrorAction SilentlyContinue
+    $Script:Ui.Prev = @()   # por si el error ha salido en pantalla: se repinta entera
+}
+function Set-UiPhase([string]$Title) {
+    # Titulo del log -> paso de la pantalla. Los pasos que se saltan quedan como "no hacia falta"
+    $u = $Script:Ui; $name = $null
+    foreach ($k in $Script:UiPhases.Keys) { if ($Title -like "$k*") { $name = $Script:UiPhases[$k]; break } }
+    $to = [Array]::IndexOf($u.Steps, "$name"); if ($to -lt 0 -or $to -le $u.At) { return }
+    for ($i = [Math]::Max(0, $u.At); $i -lt $to; $i++) {
+        $s = $u.Steps[$i]
+        if (-not $u.Sum[$s]) {
+            $n = @(); if ($u.Errs) { $n += "$($u.Errs) error$(if ($u.Errs -gt 1) { 'es' })" }; if ($u.Warns) { $n += "$($u.Warns) aviso$(if ($u.Warns -gt 1) { 's' })" }
+            Set-UiSummary $s $(if ($i -ne $u.At) { 'omitido' } elseif ($n) { "hecho, $($n -join ' y ') en el log" } else { 'hecho' })
+        }
+    }
+    Set-UiStep $name
+}
+function Show-UiApps($State) {
+    # Terminadas, en marcha y en cola, con la barra. Solo lee el estado
+    if (-not $Script:Ui.Live) { return }
+    $u = $Script:Ui; $w = (Get-UiWidth) - 6; $done = @(); $run = @(); $wait = @(); $sum = 0.0; $got = 0.0
+    foreach ($a in $Script:Apps) {
+        $r = Get-AppRecord $State $a.Name
+        if (-not $r -or $r.status -in 'skipped_by_user', 'pending') { continue }
+        $ref = [double]$Script:DryRunSeconds[$a.Name]; if ($ref -le 0) { $ref = 20.0 }; $sum += $ref
+        $secs = 0; if ($r.started) { try { $secs = [int]((Get-Date) - [datetime]$r.started).TotalSeconds } catch {} }
+        if ($r.status -eq 'running') {
+            $got += $ref * [Math]::Min(0.9, $secs / $ref)
+            $run += , (Join-LeftRight @('a', "$($Script:UiSpin[$Script:UiTick % 4]) ", 'h', $a.Name) @('f', "instalando  $secs s") $w)
+        } elseif ($r.status -eq 'retry_pending') { $run += , (Join-LeftRight @('y', "$($Script:Sqo) ", 'f', $a.Name) @('y', 'se reintenta') $w) }
+        elseif ($r.status -eq 'queued') { $wait += , (Join-LeftRight @('d', "$($Script:Sqo) ", 'f', $a.Name) @('m', 'en cola') $w) }
+        else {
+            $got += $ref; $bad = $r.status -like 'fail*' -or $r.status -in 'blocked', 'missing'
+            $note = if ($bad) { 'fallo' } elseif ($r.preinstalled) { 'ya estaba' } elseif ($r.status -eq 'ok_reboot') { 'pide reinicio' } else { "$($r.elapsed_sec) s" }
+            $c = if ($bad) { 'h' } else { 'a' }
+            $done += [pscustomobject]@{ At = "$($r.finished)"; Row = (Join-LeftRight @($c, "$($Script:Sq) ", 'm', $a.Name) @($(if ($bad) { 'h' } else { 'm' }), $note) $w) }
+        }
+    }
+    $Script:UiTick++; $u.Dyn = @()
+    $room = [Math]::Max(4, (Get-UiRoom) - $u.Body.Count - 3)
+    $nw = [Math]::Min($wait.Count, [Math]::Max(1, $room - $run.Count - [Math]::Min($done.Count, 4)))
+    $nd = [Math]::Max(0, [Math]::Min($done.Count, $room - $run.Count - $nw))
+    $rows = @(@($done | Sort-Object At | Select-Object -Last $nd) | ForEach-Object { , $_.Row })
+    $rows += @($run) + @($wait | Select-Object -First $nw)
+    $f = if ($sum -gt 0) { $got / $sum } else { 1.0 }; $total = $done.Count + $run.Count + $wait.Count
+    $rows += , @('f', '')
+    $rows += , ((Get-UiBar $f 40) + @('f', (' {0,3:N0} %' -f ($f * 100)), 'm', "   $($done.Count) de $total   $(Format-Duration (Get-Elapsed))"))
+    Set-UiDyn $rows
+}
+function Wait-UiTick($State) {
+    # Medio segundo entre vueltas del planificador, como siempre; con la interfaz se aprovecha para repintar
+    if (-not $Script:Ui.Live) { Start-Sleep -Milliseconds 500; return }
+    Save-UiError; Show-UiApps $State; Start-Sleep -Milliseconds 250; Show-UiApps $State; Start-Sleep -Milliseconds 250
+}
 # Optimizacion de Windows (apps de Store sobrantes, publicidad, arranque, barra de tareas, TRIM)
 $Script:OptimizePs1 = Join-Path $Script:ScriptDir 'Optimize.ps1'
 if (Test-Path $Script:OptimizePs1) { . $Script:OptimizePs1 }
@@ -2123,7 +2195,11 @@ function Invoke-InstallPlan {
                 }
             }
         }
-        Start-Sleep -Milliseconds 500
+        Wait-UiTick $State
+    }
+    if ($Script:Ui.Live) {
+        $r = @(Get-AllRecords $State | Where-Object { $_.status -ne 'skipped_by_user' }); $bad = @($r | Where-Object { $_.status -like 'fail*' -or $_.status -eq 'blocked' }).Count
+        Set-UiSummary 'instalar' "$($r.Count - $bad) de $($r.Count)$(if ($bad) { ", $bad con fallo" })"
     }
 }
 #endregion
@@ -2315,6 +2391,16 @@ foreach ($l in @(
     "  Phase  : $Phase   Retries: $MaxRetries   Modo: $(if ($Serial) { 'serie' } else { 'paralelo' })",
     "  Skip   : $(if ($SkipApps) { $SkipApps -join ', ' } else { '-' })   Outlook: $OutlookMethod   QuickEdit off: $quickEditOff",
     '============================================================')) { Write-Log $l 'STEP' }
+if ($Phase -in 'full','install','resume' -and (Test-Path -LiteralPath $Script:UiPs1)) {
+    . $Script:UiPs1
+    if (Test-UiConsole) {
+        try { Stop-Transcript | Out-Null } catch {}
+        $Script:UiLastError = $Error[0]
+        $ask = -not $DryRun -and -not $NoFinalize
+        Open-Ui "Preparaci$([char]0xF3)n" (@(if ($ask) { 'dominio', 'administrador' }) + 'comprobar', 'instalar', 'actualizar', 'optimizar' + @(if ($ask) { 'cierre' }) + 'resumen')
+        if (Get-Command Enable-FinalizeUi -ErrorAction SilentlyContinue) { . Enable-FinalizeUi }
+    } elseif (Test-Path $Script:FinalizePs1) { . $Script:FinalizePs1 }   # sin interfaz: las preguntas de siempre
+}
 
 # Preguntas del cierre del equipo al arrancar: el resto del despliegue va desatendido.
 $Script:FinalizeAnswers = $null; $Script:FinalizeResult = $null
@@ -2325,6 +2411,8 @@ if ($Phase -in 'full','install','resume' -and -not $DryRun -and -not $NoFinalize
         Write-Log "Finalize.ps1 no encontrado junto a Deploy.ps1: sin cierre del equipo (Administrador / usuario / dominio)" 'WARN'
     }
 }
+
+if ($Script:Ui.Live) { Set-UiPhase 'PRE-CHECKS' }
 
 # Hora del equipo antes de descargar nada (zona de Espana + reloj en hora). La duracion se mide con el reloj: se
 # recoloca el inicio para que el cambio de hora no la falsee.
@@ -2812,6 +2900,18 @@ if (-not $DryRun -and $Phase -in 'full','install','resume') {
             Add-Content -LiteralPath $reportFile -Value "`r`n**Carpeta:** se borra sola cuando terminen las actualizaciones, si no fallan (vigilante.log en ProgramData\NodeDeploy)." -Encoding UTF8 -ErrorAction SilentlyContinue
         }
     }
+}
+
+if ($Script:Ui.Live) {
+    $u = $Script:Ui; $u.Hold = $true; $u.Foot = ''; $u.Dyn = @(); $u.Alerts.Clear(); $u.Body.Clear(); $u.NoLogo = $false
+    if ($Script:FinalizeAnswers -and $failures.Count) { $u.Sum['cierre'] = 'pospuesto: hay aplicaciones con fallo' }
+    $n = @($apps | Where-Object { $_.status -ne 'skipped_by_user' }).Count
+    Write-UiOk 'aplicaciones' "$($n - $failures.Count) de $n"
+    if ($failures.Count) { Add-UiText 'h' (@($failures | ForEach-Object { $_.name }) -join ', ') 'x ' }
+    if ($Script:FinalizeResult) { foreach ($k in $Script:FinalizeResult.Keys) { Add-UiText 'm' "$($k): $($Script:FinalizeResult[$k])" } }
+    Write-UiOk 'tiempo' (Format-Duration (Get-Elapsed))
+    Write-UiOk 'informe' (Split-Path -Leaf "$reportFile")
+    $u.Hold = $false; Update-Ui; Save-UiError; Close-Ui
 }
 
 # Ejecucion terminada (los logs ya estan guardados): fuera la marca de "en curso"

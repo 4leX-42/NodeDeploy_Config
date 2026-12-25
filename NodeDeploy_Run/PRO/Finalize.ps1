@@ -172,6 +172,40 @@ function Select-UiOption {
         try { if ($null -ne $cv) { [Console]::CursorVisible = $cv } } catch {}
     }
 }
+function Enable-FinalizeUi {
+    # Con la interfaz de Ui.ps1: las mismas preguntas, dibujadas como pasos. Se carga con punto (. Enable-FinalizeUi)
+    function Write-UiRule { param([string]$Title) if ($Script:Ui.At -lt 0) { Set-UiStep 'dominio' } }
+    function Select-UiOption {
+        param([object[]]$Rows, [string]$Title, [int]$Default = 0)
+        $u = $Script:Ui; $w = (Get-UiWidth) - 6; $sel = [Math]::Max(0, [Math]::Min($Default, $Rows.Count - 1)); $buf = ''; $last = [datetime]::MinValue
+        $u.Body.Clear()
+        while ($true) {
+            $dyn = @(for ($i = 0; $i -lt $Rows.Count; $i++) {
+                $r = $Rows[$i]; $on = $i -eq $sel
+                , (Join-LeftRight @('a', $(if ($on) { '► ' } else { '  ' }), $(if ($on) { 'h' } elseif ("$($r.Key)" -eq '0') { 'm' } else { 'f' }), ('{0,2}  {1}' -f $r.Key, $r.Text)) @('m', "$($r.Hint)") $w)
+            })
+            Set-UiDyn ($dyn + , @('f', '') + , @('d', '↑↓ mover, enter elegir, o el número'))
+            if ($Script:UiKeys -and $Script:UiKeys.Count) { $k = $Script:UiKeys.Dequeue(); if ($k -is [int]) { Start-Sleep -Milliseconds $k; continue } }
+            else { $k = [Console]::ReadKey($true) }
+            switch ($k.Key) {
+                'UpArrow'   { $sel = ($sel - 1 + $Rows.Count) % $Rows.Count }
+                'DownArrow' { $sel = ($sel + 1) % $Rows.Count }
+                'Home'      { $sel = 0 }
+                'End'       { $sel = $Rows.Count - 1 }
+                'Enter'     { Set-UiDyn; return $sel }
+                default {
+                    if ("$($k.KeyChar)" -match '^\d$') {
+                        if (((Get-Date) - $last).TotalMilliseconds -gt 900) { $buf = '' }
+                        $buf += "$($k.KeyChar)"; $last = Get-Date
+                        foreach ($cand in @($buf, "$($k.KeyChar)")) {
+                            $j = [Array]::IndexOf(@($Rows | ForEach-Object { "$($_.Key)" }), $cand); if ($j -ge 0) { $sel = $j; break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 #endregion
 
 function Read-DomainChoice {
@@ -200,7 +234,7 @@ function Read-DomainChoice {
         if (-not $r) { Write-UiWarn 'no válido: el dominio con punto, o no' }
     }
     $sel = @($List | Where-Object { $_.Domain -eq $r }) | Select-Object -First 1
-    Write-Host ''
+    if (-not $Script:Ui.Live) { Write-Host '' }
     Write-UiOk 'dominio' $(if ($r -eq 'no') { 'sin dominio' } elseif ($sel) { "$r · $($sel.Name)" } else { $r })
     return $r
 }
@@ -247,6 +281,10 @@ function Read-FinalizeAnswers {
 
     # 2) Contraseña del Administrador local (dos veces), salvo que ya este activado con contraseña
     $adminPw = $null
+    if ($needAdmin -and $Script:Ui.Live) {
+        Set-UiSummary 'dominio' $(if ($Domain) { $Domain } elseif ($inDomain) { "ya en $inDomain" } else { 'sin dominio' })
+        Set-UiStep 'administrador'
+    }
     for ($i = 1; $needAdmin -and $i -le 3 -and -not $adminPw; $i++) {
         $a = Read-UiText 'contraseña para el administrador local' -Secret
         if ($a.Length -eq 0) { Write-UiWarn 'no puede estar vacía'; continue }
@@ -258,7 +296,10 @@ function Read-FinalizeAnswers {
     $domTxt = if ($Domain) { "$Domain (usuario $($cred.UserName))" } elseif ($inDomain) { "ya en $inDomain" } else { 'no' }
     $admTxt = if ($adminPw) { 'contraseña recibida' } elseif ($adminReady) { 'ya activado con contraseña' } else { 'omitido' }
     Write-Log "Cierre del equipo al final: dominio=$domTxt | Administrador local=$admTxt" 'INFO'
-    Write-Host ''
+    if ($Script:Ui.Live) {
+        Set-UiSummary 'dominio' $(if ($Domain) { $Domain } elseif ($inDomain) { "ya en $inDomain" } else { 'sin dominio' })
+        Set-UiSummary 'administrador' $admTxt
+    } else { Write-Host '' }
     return @{ Domain = $Domain; DomainCredential = $cred; AdminPassword = $adminPw; AdminReady = $adminReady; InDomain = $inDomain }
 }
 

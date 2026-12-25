@@ -197,7 +197,7 @@ nodedeploy\
 │   └── Imanage 3.0\             Drive 10.13 · Work Desktop 10.10.2.62 + Agent Services · Native 10.6.1.15
 │                                (cada InstallScript lleva su setup.iss: respuesta silenciosa del propio paquete)
 ├── NodeDeploy_Run\
-│   ├── PRO\                     Deploy.bat · Deploy.ps1 · Finalize.ps1 (cierre) · Optimize.ps1 (optimización) · Validate.ps1 · Uninstall.ps1 · Diag-iManageWD.ps1
+│   ├── PRO\                     Deploy.bat · Deploy.ps1 · Finalize.ps1 (cierre) · Ui.ps1 (interfaz) · Optimize.ps1 (optimización) · Validate.ps1 · Uninstall.ps1 · Diag-iManageWD.ps1
 │   │                            WindowsUpdate.ps1 (controladores y firmware) · RebootMonitor.ps1 (vigilante) · Cleanup.ps1 (borrado de la carpeta)
 │   │                            Lenovo.ps1 · Quitar-McAfee-LG.ps1 · Samsung.ps1 (pasos por marca) · Recoger-Equipo.ps1 (diagnóstico, solo lee)
 │   │                            README.md (técnico) · QUICK_START.md · CHECKLIST.md
@@ -232,10 +232,10 @@ nodedeploy\
 
 ---
 
-_Última actualización: 2026-11-16 — NodeDeploy PRO v5.7.8 (pasos por marca, Samsung, reinicio corregido)_
+_Última actualización: 2026-12-25 — NodeDeploy PRO v5.8.0 (interfaz por pasos con el logo)_
 </details>
 
-<sub>Última actualización: 2026-11-16 — NodeDeploy PRO v5.7.8 (pasos por marca, Samsung, reinicio corregido)</sub>
+<sub>Última actualización: 2026-12-25 — NodeDeploy PRO v5.8.0 (interfaz por pasos con el logo)</sub>
 
 </details>
 
