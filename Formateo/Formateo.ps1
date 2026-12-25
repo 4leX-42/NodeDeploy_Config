@@ -84,8 +84,8 @@ $Script:Sqo = [string][char]0x25A1    # cuadro vacio
 $Script:Rail = [string][char]0x2502   # linea vertical
 $Script:Bar1 = [string][char]0x2501; $Script:Bar0 = [string][char]0x2500
 $Script:UiEsc = [string][char]27
-$Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78' }
-$Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow' }   # consola sin color de 24 bits
+$Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78'; b = '223;233;242;1'; n = '74;93;109;22' }   # b = blanco en negrita, n = la quita
+$Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow'; b = 'White'; n = 'DarkGray' }   # consola sin color de 24 bits
 $Script:Ui = @{ Live = $false; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
     Head = ''; Body = (New-Object System.Collections.Generic.List[object]); Alerts = (New-Object System.Collections.Generic.List[string]); Dyn = @(); Prev = @(); Shown = -1; Top = 0; NoLogo = $false }
 
@@ -224,7 +224,7 @@ function Update-Ui {
     if (-not $Script:Ui.Live -or $Script:Ui.Hold) { return }   # Hold: se juntan lineas y se pintan de una vez
     $u = $Script:Ui; $w = Get-UiWidth
     $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('f', '')); $rows.Add(@('f', '  Formateo', 'd', "  $env:COMPUTERNAME")); $rows.Add(@('f', ''))
+    $rows.Add(@('f', '')); $rows.Add(@('a', '  > ', 'b', 'F o r m a t e o', 'n', "   $env:COMPUTERNAME")); $rows.Add(@('f', ''))
     for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('a', "  $($Script:Sq)", 'm', ('  {0,-12}{1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
     $promptRow = -1
     if ($u.At -ge 0) {
