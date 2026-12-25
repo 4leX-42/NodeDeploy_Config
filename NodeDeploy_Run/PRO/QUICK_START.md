@@ -14,6 +14,7 @@ nodedeploy\
     ├── Deploy.bat            <- LANZAR AQUÍ
     ├── Deploy.ps1
     ├── Finalize.ps1          <- cierre: Administrador, usuario, dominio
+    ├── Ui.ps1                <- interfaz por pasos con el logo (solo dibuja)
     ├── Lenovo.ps1            <- controladores, firmware y BIOS de Lenovo
     ├── Quitar-McAfee-LG.ps1  <- LG: quita el McAfee de fabrica
     ├── Samsung.ps1           <- Samsung: diagnostico en los logs (Recoger-Equipo.ps1)
