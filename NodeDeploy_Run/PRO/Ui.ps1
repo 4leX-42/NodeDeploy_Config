@@ -2,14 +2,16 @@
 # Uso: . Ui.ps1; if (Test-UiConsole) { Open-Ui 'Titulo' @('paso1', 'paso2') }; Set-UiStep / Set-UiSummary; Stop-Logo al salir.
 # Si no se llama a Open-Ui, $Script:Ui.Live queda en $false y las funciones escriben texto normal.
 $Script:UiPrompt = [string][char]0x203A      # >
-$Script:Sq = [string][char]0x25A0     # cuadro lleno
-$Script:Sqo = [string][char]0x25A1    # cuadro vacio
+$Script:UiClasica = -not $env:WT_SESSION -and [Environment]::OSVersion.Version.Build -lt 22621   # consola de Windows 10: sin logo y con simbolos que tiene su letra
+$Script:Sq = [string][char]$(if ($Script:UiClasica) { 0x25A0 } else { 0x25CF })     # paso hecho o en curso
+$Script:Sqo = [string][char]0x25CB    # paso que falta
 $Script:Rail = [string][char]0x2502   # linea vertical
-$Script:Bar1 = [string][char]0x2501; $Script:Bar0 = [string][char]0x2500
+$Script:Coin = $(if ($Script:UiClasica) { 'B' } else { [string][char]0x20BF })   # moneda que avanza por la barra
+$Script:Bar1 = [string][char]$(if ($Script:UiClasica) { 0x2500 } else { 0x2501 }); $Script:Bar0 = [string][char]0x2500
 $Script:UiEsc = [string][char]27
-$Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78'; b = '223;233;242;1'; n = '74;93;109;22' }   # b = blanco en negrita, n = la quita
-$Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow'; b = 'White'; n = 'DarkGray' }   # consola sin color de 24 bits
-$Script:Ui = @{ Live = $false; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @(); At = -1; Title = ''; Foot = ''; Trim = $false; Errs = 0; Warns = 0; Progress = 'Continue'; Sum = @{}; Prompt = $false
+$Script:UiRgb = @{ a = '214;32;52'; h = '255;120;126'; f = '237;237;237'; m = '158;158;158'; d = '92;92;92'; y = '242;193;78'; b = '255;255;255;1'; n = '92;92;92;22'; c = '250;180;30' }   # a = rojo de marca (donde estas), h = rojo claro (fallo), f = blanco (hecho), b = negrita, n = la quita, c = barra de progreso
+$Script:Ui16 = @{ a = 'Red'; h = 'Red'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow'; b = 'White'; n = 'DarkGray'; c = 'Yellow' }   # consola sin color de 24 bits
+$Script:Ui = @{ Live = $false; Size = ''; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @(); At = -1; Title = ''; Foot = ''; Trim = $false; Errs = 0; Warns = 0; Progress = 'Continue'; Sum = @{}; Prompt = $false
     Head = ''; Body = (New-Object System.Collections.Generic.List[object]); Alerts = (New-Object System.Collections.Generic.List[string]); Dyn = @(); Prev = @(); Shown = -1; Top = 0; NoLogo = $false }
 
 #region Logo animado (solo dibujo). Lo pinta otro hilo en las lineas 2 a 5; la interfaz va debajo (Ui.Top)
@@ -66,7 +68,14 @@ function Get-LogoFrame([double]$t, [bool]$fijo) {
 }
 [Threading.Thread]::CurrentThread.Priority = 'BelowNormal'
 $cache = New-Object 'string[]' 300; $clock = [Diagnostics.Stopwatch]::StartNew()
+$last = ''; $same = 0
 while (-not $S.Stop) {
+    if ($S.Page) {
+        # La ventana ha cambiado de tamano: con el nuevo quieto 200 ms, se repinta entera
+        $z = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+        if ($z -ne $S.Size) { if ($z -eq $last) { $same++ } else { $last = $z; $same = 0 } } else { $last = ''; $same = 0 }
+        if ($same -ge 5) { $UiHost.Write("$esc[?7l$esc[2J$($S.Page)$esc[?7h"); $S.Size = $z; $same = 0 }
+    }
     $n = [int][math]::Floor($clock.Elapsed.TotalMilliseconds / 40); $i = $n % 300
     if ($S.Show) {
         $c = if ($n -ge 300 -and $cache[$i]) { $cache[$i] } else { Get-LogoFrame ($n * 40) $false }
@@ -82,8 +91,8 @@ function Start-Logo {
     # Si algo falla, la interfaz sigue igual sin logo
     try {
         if (-not $Script:Ui.Vt -or [Console]::WindowWidth -lt 42) { return }
-        if (-not $env:WT_SESSION -and [Environment]::OSVersion.Version.Build -lt 22621) { return }
-        $s = [hashtable]::Synchronized(@{ Stop = $false; Show = $false; Frames = 0 })
+        if ($Script:UiClasica) { return }
+        $s = [hashtable]::Synchronized(@{ Stop = $false; Show = $false; Frames = 0; Page = ''; Size = '' })
         $ps = [powershell]::Create(); [void]$ps.AddScript($Script:LogoWorker.ToString()).AddArgument($s).AddArgument($Host.UI)
         $Script:Logo = @{ State = $s; Ps = $ps; Run = $ps.BeginInvoke() }
     } catch { $Script:Logo = $null }
@@ -122,11 +131,11 @@ function Get-UiRoom {
     return [Math]::Max(1, [Console]::WindowHeight - 7 - $used)
 }
 function Test-UiConsole {
-    # La interfaz solo sale en una consola de verdad de Windows 11 o Windows Terminal; si no, el script pinta como siempre
+    # La interfaz solo sale en una consola de verdad de Windows 10 o 11; si no, el script pinta como siempre
     try {
         if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) { return $false }
         if ([Console]::WindowHeight -lt 24 -or [Console]::WindowWidth -lt 60) { return $false }
-        return [bool]($Host.UI.SupportsVirtualTerminal -and ($env:WT_SESSION -or [Environment]::OSVersion.Version.Build -ge 22621))
+        return [bool]($Host.UI.SupportsVirtualTerminal -and ($env:WT_SESSION -or [Environment]::OSVersion.Version.Build -ge 15063))
     } catch { return $false }
 }
 function Open-Ui([string]$Title, [string[]]$Steps = @()) {
@@ -180,13 +189,17 @@ function Update-Ui {
     if (-not $Script:Ui.Live -or $Script:Ui.Hold) { return }
     if ($Script:Ui.Trim) { $room = Get-UiRoom; while ($Script:Ui.Body.Count -gt 1 -and $Script:Ui.Body.Count -gt $room) { $Script:Ui.Body.RemoveAt(0) } }   # Hold: se juntan lineas y se pintan de una vez
     $u = $Script:Ui; $w = Get-UiWidth
+    $z = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+    if ($u.Size -ne $z) { if ($u.Size) { Clear-Host; $u.Prev = @(); $u.Shown = -1 }; $u.Size = $z }
+    if ($Script:Logo) { $Script:Logo.State.Page = '' }
     $rows = New-Object System.Collections.Generic.List[object]
+    if ($Script:UiClasica) { $rows.Add(@('f', '')); $rows.Add(@('b', '  A   N   D   E   R   S   E   N')) }   # sin logo, el nombre
     $rows.Add(@('f', '')); $rows.Add(@('a', '  > ', 'b', ($u.Title.ToCharArray() -join ' '), 'n', "   $env:COMPUTERNAME")); $rows.Add(@('f', ''))
-    for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('a', "  $($Script:Sq)", 'm', ('  {0,-15} {1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
+    for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('f', "  $($Script:Sq)", 'm', ('  {0,-15} {1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
     $promptRow = -1
     if ($u.At -ge 0) {
         if ($u.At) { $rows.Add(@('d', "  $($Script:Rail)")) }
-        $rows.Add(@('a', "  $($Script:Sq)  $($u.Steps[$u.At])")); $rows.Add(@('a', "  $($Script:Rail)"))
+        $rows.Add(@('a', "  $($Script:Sq)  ", 'b', "$($u.Steps[$u.At])")); $rows.Add(@('a', "  $($Script:Rail)"))
         foreach ($b in $u.Body) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
         foreach ($b in $u.Dyn) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
         $promptRow = $rows.Count - 1
@@ -205,11 +218,11 @@ function Update-Ui {
     if ($rows.Count + $left -le $h) { for ($i = $u.At + 1; $i -lt $u.Steps.Count; $i++) { $rows.Add(@('d', "  $($Script:Sqo)", 'm', "  $($u.Steps[$i])")) } }
     if ($rows.Count -gt $h) {
         # No cabe (lista larga, ventana pequena): el contenido va seguido, con desplazamiento, para que no se pierda ninguna linea
-        if ($u.Shown -lt 0) { Clear-Ui; $u.Shown = 0; Write-SegPlain @('a', "  $($Script:Sq)  $($u.Steps[$u.At])") }
+        if ($u.Shown -lt 0) { Clear-Ui; $u.Shown = 0; Write-SegPlain @('a', "  $($Script:Sq)  ", 'b', "$($u.Steps[$u.At])") }
         for (; $u.Shown -lt $u.Body.Count; $u.Shown++) { Write-SegPlain (@('f', '     ') + $u.Body[$u.Shown]) }
         if ($u.Dyn.Count) {
             $s = Limit-Seg (@('f', '     ') + $u.Dyn[-1]) $w
-            if ($u.Prompt) { foreach ($b in @($u.Dyn | Select-Object -SkipLast 1)) { Write-SegPlain (@('f', '     ') + $b) }; Write-Host (-join @(for ($i = 1; $i -lt $s.Count; $i += 2) { $s[$i] })) -ForegroundColor Cyan -NoNewline }
+            if ($u.Prompt) { foreach ($b in @($u.Dyn | Select-Object -SkipLast 1)) { Write-SegPlain (@('f', '     ') + $b) }; Write-Host (-join @(for ($i = 1; $i -lt $s.Count; $i += 2) { $s[$i] })) -ForegroundColor White -NoNewline }
             else { $t = ''; for ($i = 1; $i -lt $s.Count; $i += 2) { $t += $s[$i] }; Write-Host ("`r" + $t.PadRight($w) + "`r") -NoNewline }
         }
         $u.Prev = @(); return
@@ -227,6 +240,11 @@ function Update-Ui {
         if ($u.Prompt) { [void]$sb.Append("$($Script:UiEsc)[$($promptRow + 1 + $u.Top);$([Math]::Min($w, (Get-SegLength $rows[$promptRow])) + 1)H") } else { [void]$sb.Append("$($Script:UiEsc)[$($new.Count + 1 + $u.Top);1H") }
         if ($u.Prompt) { [void]$sb.Append("$($Script:UiEsc)[?25h") }
         Write-Host $sb.ToString() -NoNewline
+        if ($Script:Logo) {
+            $pg = New-Object Text.StringBuilder; for ($i = 0; $i -lt $new.Count; $i++) { [void]$pg.Append("$($Script:UiEsc)[$($i + 1 + $u.Top);1H$($new[$i])") }
+            $end = if ($u.Prompt) { "$($promptRow + 1 + $u.Top);$([Math]::Min($w, (Get-SegLength $rows[$promptRow])) + 1)" } else { "$($new.Count + 1 + $u.Top);1" }
+            $Script:Logo.State.Size = $z; $Script:Logo.State.Page = "$pg$($Script:UiEsc)[${end}H"
+        }
     } else {
         $top = [Console]::WindowTop
         for ($i = 0; $i -lt $max; $i++) {
@@ -246,7 +264,7 @@ function Set-UiStep([string]$Name) {
     $u.At = [Array]::IndexOf($u.Steps, $Name); $u.Body.Clear(); $u.Dyn = @(); $u.NoLogo = $false; $u.Foot = ''
     if ($u.Trim) { $u.Alerts.Clear(); $u.Errs = 0; $u.Warns = 0 }
     if ($u.Shown -ge 0) { Write-Host ''; $u.Shown = -1; Clear-Ui; $u.Prev = @() }
-    if ($u.Live) { Update-Ui } else { Write-Host ''; Write-SegPlain @('a', "  $($Script:Sq)  $Name") }
+    if ($u.Live) { Update-Ui } else { Write-Host ''; Write-SegPlain @('a', "  $($Script:Sq)  ", 'b', $Name) }
 }
 function Set-UiSummary([string]$Name, [string]$Text) { $Script:Ui.Sum[$Name] = $Text }
 function Set-UiDyn([object[]]$Lines = @()) { if ($Script:Ui.Live) { $Script:Ui.Dyn = @($Lines); Update-Ui } }
@@ -281,6 +299,6 @@ function Close-Ui {
     Stop-Logo; $Script:Ui.Live = $false; $global:ProgressPreference = $Script:Ui.Progress; Write-Host "$($Script:UiEsc)[?25h" -NoNewline
 }
 function Get-UiBar([double]$Frac, [int]$Width) {
-    $n = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $Frac)) * $Width)
-    return , @('a', ($Script:Bar1 * $n), 'd', ($Script:Bar0 * ($Width - $n)))
+    $n = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $Frac)) * ($Width - 1))
+    return , @('c', ($Script:Bar1 * $n), 'c', $Script:Coin, 'd', ($Script:Bar0 * ($Width - 1 - $n)))
 }
