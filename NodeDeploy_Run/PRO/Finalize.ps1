@@ -182,7 +182,7 @@ function Enable-FinalizeUi {
         while ($true) {
             $dyn = @(for ($i = 0; $i -lt $Rows.Count; $i++) {
                 $r = $Rows[$i]; $on = $i -eq $sel
-                , (Join-LeftRight @('a', $(if ($on) { '► ' } else { '  ' }), $(if ($on) { 'h' } elseif ("$($r.Key)" -eq '0') { 'm' } else { 'f' }), ('{0,2}  {1}' -f $r.Key, $r.Text)) @('m', "$($r.Hint)") $w)
+                , (Join-LeftRight @('a', $(if ($on) { '► ' } else { '  ' }), $(if ($on) { 'b' } elseif ("$($r.Key)" -eq '0') { 'm' } else { 'f' }), ('{0,2}  {1}' -f $r.Key, $r.Text)) @('m', "$($r.Hint)") $w)
             })
             Set-UiDyn ($dyn + , @('f', '') + , @('d', '↑↓ mover, enter elegir, o el número'))
             if ($Script:UiKeys -and $Script:UiKeys.Count) { $k = $Script:UiKeys.Dequeue(); if ($k -is [int]) { Start-Sleep -Milliseconds $k; continue } }

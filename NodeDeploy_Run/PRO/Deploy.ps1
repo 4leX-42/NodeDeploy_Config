@@ -1147,13 +1147,13 @@ function Show-UiApps($State) {
         $secs = 0; if ($r.started) { try { $secs = [int]((Get-Date) - [datetime]$r.started).TotalSeconds } catch {} }
         if ($r.status -eq 'running') {
             $got += $ref * [Math]::Min(0.9, $secs / $ref)
-            $run += , (Join-LeftRight @('a', "$($Script:UiSpin[$Script:UiTick % 4]) ", 'h', $a.Name) @('f', "instalando  $secs s") $w)
+            $run += , (Join-LeftRight @('a', "$($Script:UiSpin[$Script:UiTick % 4]) ", 'f', $a.Name) @('f', "instalando  $secs s") $w)
         } elseif ($r.status -eq 'retry_pending') { $run += , (Join-LeftRight @('y', "$($Script:Sqo) ", 'f', $a.Name) @('y', 'se reintenta') $w) }
         elseif ($r.status -eq 'queued') { $wait += , (Join-LeftRight @('d', "$($Script:Sqo) ", 'f', $a.Name) @('m', 'en cola') $w) }
         else {
             $got += $ref; $bad = $r.status -like 'fail*' -or $r.status -in 'blocked', 'missing'
             $note = if ($bad) { 'fallo' } elseif ($r.preinstalled) { 'ya estaba' } elseif ($r.status -eq 'ok_reboot') { 'pide reinicio' } else { "$($r.elapsed_sec) s" }
-            $c = if ($bad) { 'h' } else { 'a' }
+            $c = if ($bad) { 'h' } else { 'f' }
             $done += [pscustomobject]@{ At = "$($r.finished)"; Row = (Join-LeftRight @($c, "$($Script:Sq) ", 'm', $a.Name) @($(if ($bad) { 'h' } else { 'm' }), $note) $w) }
         }
     }

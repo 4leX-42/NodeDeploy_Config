@@ -79,14 +79,16 @@ $Script:LogFile = Join-Path $logDir "Formateo_$($env:COMPUTERNAME)_$stamp.txt"
 # Una linea es una lista de pares color, texto. En vivo se compone la pantalla entera en memoria y se escriben solo las
 # lineas que cambian, en una sola llamada. Sin consola (redirigido, -Simular) sale el mismo texto seguido, sin dibujar.
 $Script:UiPrompt = [string][char]0x203A      # >
-$Script:Sq = [string][char]0x25A0     # cuadro lleno
-$Script:Sqo = [string][char]0x25A1    # cuadro vacio
+$Script:UiClasica = -not $env:WT_SESSION -and [Environment]::OSVersion.Version.Build -lt 22621   # consola de Windows 10: sin logo y con simbolos que tiene su letra
+$Script:Sq = [string][char]$(if ($Script:UiClasica) { 0x25A0 } else { 0x25CF })     # paso hecho o en curso
+$Script:Sqo = [string][char]0x25CB    # paso que falta
 $Script:Rail = [string][char]0x2502   # linea vertical
-$Script:Bar1 = [string][char]0x2501; $Script:Bar0 = [string][char]0x2500
+$Script:Coin = $(if ($Script:UiClasica) { 'B' } else { [string][char]0x20BF })   # moneda que avanza por la barra
+$Script:Bar1 = [string][char]$(if ($Script:UiClasica) { 0x2500 } else { 0x2501 }); $Script:Bar0 = [string][char]0x2500
 $Script:UiEsc = [string][char]27
-$Script:UiRgb = @{ a = '53;214;240'; h = '255;79;139'; f = '223;233;242'; m = '125;144;163'; d = '74;93;109'; y = '242;193;78'; b = '223;233;242;1'; n = '74;93;109;22' }   # b = blanco en negrita, n = la quita
-$Script:Ui16 = @{ a = 'Cyan'; h = 'Magenta'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow'; b = 'White'; n = 'DarkGray' }   # consola sin color de 24 bits
-$Script:Ui = @{ Live = $false; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
+$Script:UiRgb = @{ a = '214;32;52'; h = '255;120;126'; f = '237;237;237'; m = '158;158;158'; d = '92;92;92'; y = '242;193;78'; b = '255;255;255;1'; n = '92;92;92;22'; c = '250;180;30' }   # a = rojo de marca (donde estas), h = rojo claro (fallo), f = blanco (hecho), b = negrita, n = la quita, c = barra de progreso
+$Script:Ui16 = @{ a = 'Red'; h = 'Red'; f = 'White'; m = 'Gray'; d = 'DarkGray'; y = 'Yellow'; b = 'White'; n = 'DarkGray'; c = 'Yellow' }   # consola sin color de 24 bits
+$Script:Ui = @{ Live = $false; Size = ''; Hold = $false; OnPrompt = $null; Vt = $false; Steps = @('acciones', 'usuarios', 'borrar', 'rastro', 'comprobar'); At = -1; Sum = @{}; Prompt = $false
     Head = ''; Body = (New-Object System.Collections.Generic.List[object]); Alerts = (New-Object System.Collections.Generic.List[string]); Dyn = @(); Prev = @(); Shown = -1; Top = 0; NoLogo = $false }
 
 #region Logo animado (solo dibujo). Lo pinta otro hilo en las lineas 2 a 5; la interfaz va debajo (Ui.Top)
@@ -143,7 +145,14 @@ function Get-LogoFrame([double]$t, [bool]$fijo) {
 }
 [Threading.Thread]::CurrentThread.Priority = 'BelowNormal'
 $cache = New-Object 'string[]' 300; $clock = [Diagnostics.Stopwatch]::StartNew()
+$last = ''; $same = 0
 while (-not $S.Stop) {
+    if ($S.Page) {
+        # La ventana ha cambiado de tamano: con el nuevo quieto 200 ms, se repinta entera
+        $z = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+        if ($z -ne $S.Size) { if ($z -eq $last) { $same++ } else { $last = $z; $same = 0 } } else { $last = ''; $same = 0 }
+        if ($same -ge 5) { $UiHost.Write("$esc[?7l$esc[2J$($S.Page)$esc[?7h"); $S.Size = $z; $same = 0 }
+    }
     $n = [int][math]::Floor($clock.Elapsed.TotalMilliseconds / 40); $i = $n % 300
     if ($S.Show) {
         $c = if ($n -ge 300 -and $cache[$i]) { $cache[$i] } else { Get-LogoFrame ($n * 40) $false }
@@ -159,8 +168,8 @@ function Start-Logo {
     # Si algo falla, la interfaz sigue igual sin logo
     try {
         if (-not $Script:Ui.Vt -or [Console]::WindowWidth -lt 42) { return }
-        if (-not $env:WT_SESSION -and [Environment]::OSVersion.Version.Build -lt 22621) { return }
-        $s = [hashtable]::Synchronized(@{ Stop = $false; Show = $false; Frames = 0 })
+        if ($Script:UiClasica) { return }
+        $s = [hashtable]::Synchronized(@{ Stop = $false; Show = $false; Frames = 0; Page = ''; Size = '' })
         $ps = [powershell]::Create(); [void]$ps.AddScript($Script:LogoWorker.ToString()).AddArgument($s).AddArgument($Host.UI)
         $Script:Logo = @{ State = $s; Ps = $ps; Run = $ps.BeginInvoke() }
     } catch { $Script:Logo = $null }
@@ -223,13 +232,17 @@ function Write-SegPlain($Seg) {
 function Update-Ui {
     if (-not $Script:Ui.Live -or $Script:Ui.Hold) { return }   # Hold: se juntan lineas y se pintan de una vez
     $u = $Script:Ui; $w = Get-UiWidth
+    $z = "$([Console]::WindowWidth)x$([Console]::WindowHeight)"
+    if ($u.Size -ne $z) { if ($u.Size) { Clear-Host; $u.Prev = @(); $u.Shown = -1 }; $u.Size = $z }
+    if ($Script:Logo) { $Script:Logo.State.Page = '' }
     $rows = New-Object System.Collections.Generic.List[object]
+    if ($Script:UiClasica) { $rows.Add(@('f', '')); $rows.Add(@('b', '  A   N   D   E   R   S   E   N')) }   # sin logo, el nombre
     $rows.Add(@('f', '')); $rows.Add(@('a', '  > ', 'b', 'F o r m a t e o', 'n', "   $env:COMPUTERNAME")); $rows.Add(@('f', ''))
-    for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('a', "  $($Script:Sq)", 'm', ('  {0,-12}{1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
+    for ($i = 0; $i -lt $u.At; $i++) { $rows.Add(@('f', "  $($Script:Sq)", 'm', ('  {0,-12}{1}' -f $u.Steps[$i], $u.Sum[$u.Steps[$i]]))) }
     $promptRow = -1
     if ($u.At -ge 0) {
         if ($u.At) { $rows.Add(@('d', "  $($Script:Rail)")) }
-        $rows.Add(@('a', "  $($Script:Sq)  $($u.Steps[$u.At])")); $rows.Add(@('a', "  $($Script:Rail)"))
+        $rows.Add(@('a', "  $($Script:Sq)  ", 'b', "$($u.Steps[$u.At])")); $rows.Add(@('a', "  $($Script:Rail)"))
         foreach ($b in $u.Body) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
         foreach ($b in $u.Dyn) { $rows.Add(@('a', "  $($Script:Rail)  ") + $b) }
         $promptRow = $rows.Count - 1
@@ -247,11 +260,11 @@ function Update-Ui {
     if ($rows.Count + $left -le $h) { for ($i = $u.At + 1; $i -lt $u.Steps.Count; $i++) { $rows.Add(@('d', "  $($Script:Sqo)", 'm', "  $($u.Steps[$i])")) } }
     if ($rows.Count -gt $h) {
         # No cabe (lista larga, ventana pequena): el contenido va seguido, con desplazamiento, para que no se pierda ninguna linea
-        if ($u.Shown -lt 0) { Clear-Ui; $u.Shown = 0; Write-SegPlain @('a', "  $($Script:Sq)  $($u.Steps[$u.At])") }
+        if ($u.Shown -lt 0) { Clear-Ui; $u.Shown = 0; Write-SegPlain @('a', "  $($Script:Sq)  ", 'b', "$($u.Steps[$u.At])") }
         for (; $u.Shown -lt $u.Body.Count; $u.Shown++) { Write-SegPlain (@('f', '     ') + $u.Body[$u.Shown]) }
         if ($u.Dyn.Count) {
             $s = Limit-Seg (@('f', '     ') + $u.Dyn[-1]) $w
-            if ($u.Prompt) { foreach ($b in @($u.Dyn | Select-Object -SkipLast 1)) { Write-SegPlain (@('f', '     ') + $b) }; Write-Host (-join @(for ($i = 1; $i -lt $s.Count; $i += 2) { $s[$i] })) -ForegroundColor Cyan -NoNewline }
+            if ($u.Prompt) { foreach ($b in @($u.Dyn | Select-Object -SkipLast 1)) { Write-SegPlain (@('f', '     ') + $b) }; Write-Host (-join @(for ($i = 1; $i -lt $s.Count; $i += 2) { $s[$i] })) -ForegroundColor White -NoNewline }
             else { $t = ''; for ($i = 1; $i -lt $s.Count; $i += 2) { $t += $s[$i] }; Write-Host ("`r" + $t.PadRight($w) + "`r") -NoNewline }
         }
         $u.Prev = @(); return
@@ -268,6 +281,11 @@ function Update-Ui {
         if ($u.Prompt) { [void]$sb.Append("$($Script:UiEsc)[$($promptRow + 1 + $u.Top);$([Math]::Min($w, (Get-SegLength $rows[$promptRow])) + 1)H") } else { [void]$sb.Append("$($Script:UiEsc)[$($new.Count + 1 + $u.Top);1H") }
         [void]$sb.Append("$($Script:UiEsc)[?25h")
         Write-Host $sb.ToString() -NoNewline
+        if ($Script:Logo) {
+            $pg = New-Object Text.StringBuilder; for ($i = 0; $i -lt $new.Count; $i++) { [void]$pg.Append("$($Script:UiEsc)[$($i + 1 + $u.Top);1H$($new[$i])") }
+            $end = if ($u.Prompt) { "$($promptRow + 1 + $u.Top);$([Math]::Min($w, (Get-SegLength $rows[$promptRow])) + 1)" } else { "$($new.Count + 1 + $u.Top);1" }
+            $Script:Logo.State.Size = $z; $Script:Logo.State.Page = "$pg$($Script:UiEsc)[${end}H"
+        }
     } else {
         $top = [Console]::WindowTop
         for ($i = 0; $i -lt $max; $i++) {
@@ -286,7 +304,7 @@ function Set-UiStep([string]$Name) {
     if ($u.Steps -notcontains $Name) { $u.Steps = @($u.Steps[0..([Math]::Max(0, $u.At))]) + $Name + @($u.Steps | Select-Object -Skip ([Math]::Max(0, $u.At) + 1)) }
     $u.At = [Array]::IndexOf($u.Steps, $Name); $u.Body.Clear(); $u.Dyn = @(); $u.NoLogo = $false
     if ($u.Shown -ge 0) { Write-Host ''; $u.Shown = -1; Clear-Ui; $u.Prev = @() }
-    if ($u.Live) { Update-Ui } else { Write-Host ''; Write-SegPlain @('a', "  $($Script:Sq)  $Name") }
+    if ($u.Live) { Update-Ui } else { Write-Host ''; Write-SegPlain @('a', "  $($Script:Sq)  ", 'b', $Name) }
 }
 function Set-UiSummary([string]$Name, [string]$Text) { $Script:Ui.Sum[$Name] = $Text }
 function Set-UiDyn([object[]]$Lines = @()) { if ($Script:Ui.Live) { $Script:Ui.Dyn = @($Lines); Update-Ui } }
@@ -322,15 +340,15 @@ function Write-Log([string]$Msg, [string]$Lvl = 'INFO') {
 function Say([string]$Msg, [string]$Lvl = 'INFO') {
     Write-Log $Msg $Lvl
     switch ($Lvl) {
-        'OK'    { Add-UiText 'a' $Msg }
+        'OK'    { Add-UiText 'f' $Msg }
         'WARN'  { Write-UiWarn $Msg }
         'ERROR' { if ($Script:Ui.Live) { $Script:Ui.Alerts.Add($Msg); Update-Ui } else { Write-SegPlain @('h', "  x $Msg") } }   # en vivo se queda a la vista hasta el final
         default { Write-UiNote $Msg }
     }
 }
 function Get-UiBar([double]$Frac, [int]$Width) {
-    $n = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $Frac)) * $Width)
-    return , @('a', ($Script:Bar1 * $n), 'd', ($Script:Bar0 * ($Width - $n)))
+    $n = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $Frac)) * ($Width - 1))
+    return , @('c', ($Script:Bar1 * $n), 'c', $Script:Coin, 'd', ($Script:Bar0 * ($Width - 1 - $n)))
 }
 function Format-Size([double]$Bytes) {
     if ($Bytes -lt 0) { return '?' }
@@ -1098,7 +1116,7 @@ function Invoke-TraceAsSystem([string[]]$DeletedSids, [string[]]$PendingSids) {
                 if ($st.Count) {
                     $w = (Get-UiWidth) - 6
                     $done = @($st | Select-Object -SkipLast 1 | ForEach-Object { , ($_ -split '\|') } | Where-Object { $_[0] -notin 'LIMPIO', 'SE QUEDA' } | Select-Object -Last 10)
-                    $dyn = @($done | ForEach-Object { , (Join-LeftRight @($(if ($_[0] -eq 'BORRADO') { 'a' } elseif ($_[0] -eq 'FALLO') { 'h' } else { 'y' }), "$($Script:Sq) ", 'f', $_[1]) @('m', $(if ($_[2] -and $_[2] -ne '0') { "$($_[2]) s".Replace('.', ',') } else { '' })) $w) })
+                    $dyn = @($done | ForEach-Object { , (Join-LeftRight @($(if ($_[0] -eq 'BORRADO') { 'f' } elseif ($_[0] -eq 'FALLO') { 'h' } else { 'y' }), "$($Script:Sq) ", 'f', $_[1]) @('m', $(if ($_[2] -and $_[2] -ne '0') { "$($_[2]) s".Replace('.', ',') } else { '' })) $w) })
                     $dyn += , @('a', "$($Script:Spin[$tick % 4]) $($st[-1])")
                     Set-UiDyn $dyn
                 }
@@ -1275,7 +1293,7 @@ function Show-Accounts($Found) {
         $right = '{0}  {1}  {2,9}' -f $short.PadRight(10), $last.PadRight(10), (Format-Size $it.Bytes)
         $room = $w - $right.Length - 6
         if ($name.Length -gt $room) { $name = $name.Substring(0, $room - 3) + '...' }
-        Add-UiLine (Join-LeftRight @('f', ('{0,2}  ' -f ($i + 1)), 'h', $name) @('m', $right) $w)
+        Add-UiLine (Join-LeftRight @('m', ('{0,2}  ' -f ($i + 1)), 'f', $name) @('m', $right) $w)
         if ($it.Loaded) { Add-UiLine @('y', '    ! sesion abierta, se cierra') }
         Write-Log ("[{0}] {1} | {2} | {3} | {4} | {5} | ultimo uso {6}" -f ($i + 1), $it.Label, $it.Kind, $it.Sid, $it.Path, (Format-Size $it.Bytes), $last)
     }
@@ -1543,12 +1561,12 @@ function Show-DeleteStep([int]$Now, [double]$Freed, [double]$Frac, [double]$Eta,
         $d = $toDelete[$i]; $size = Format-Size $d.Bytes
         if ($marks.ContainsKey($i)) {
             $k = $marks[$i]
-            $c = if ($k.Status -eq 'ok') { 'a' } elseif ($k.Status -eq 'loaded') { 'y' } else { 'h' }
+            $c = if ($k.Status -eq 'ok') { 'f' } elseif ($k.Status -eq 'loaded') { 'y' } else { 'h' }
             $note = if ($k.Status -eq 'ok') { '' } elseif ($k.Status -eq 'loaded') { '  en uso, se borra al reiniciar' } else { '  no se pudo borrar entero' }
             $dyn += , (Join-LeftRight @($c, "$($Script:Sq) ", 'm', "$($d.Label)", $c, $note) @('m', ('{0}  {1,6}' -f $size, "$([int]$k.Secs) s")) $w)
         } elseif ($i -eq $Now) {
             $part = if ($d.Bytes -gt 0) { "$(Format-Size ([Math]::Min($Freed, [double]$d.Bytes))) de $size" } else { $size }
-            $dyn += , (Join-LeftRight @('a', "$($Script:Spin[$Tick % 4]) ", 'h', "$($d.Label)") @('f', $part) $w)
+            $dyn += , (Join-LeftRight @('a', "$($Script:Spin[$Tick % 4]) ", 'f', "$($d.Label)") @('f', $part) $w)
         } else { $dyn += , (Join-LeftRight @('d', "$($Script:Sqo) ", 'f', "$($d.Label)") @('m', $size) $w) }
     }
     $tail = if ($Frac -ge 1) { '' } elseif ($Eta -lt 0) { '   calculando' } else { "   quedan $(Format-Eta $Eta)" }
@@ -1632,7 +1650,7 @@ if ($doTrace) {
             'FALLO'   { Write-SegPlain @('h', "  x $t") }
             'REVISAR' { Write-UiWarn $t }
             'OMITIDO' { Write-UiWarn $t }
-            'BORRADO' { Add-UiText 'a' $t '+ ' }
+            'BORRADO' { Add-UiText 'f' $t '+ ' }
             default   { Write-UiNote "$t$(if ($r.Status -eq 'AL REINICIAR') { ' (al reiniciar)' })" }
         }
     }
@@ -1741,7 +1759,7 @@ $verdictLine = if ($ok) { 'RESULTADO: OK, verificado. El usuario nuevo entra con
     else { 'RESULTADO: PARCIAL. Revisa los avisos; tras reiniciar se puede volver a lanzar.' }
 if ($live) {
     Write-Log $verdictLine $(if ($ok -or $pendOnly) { 'OK' } else { 'WARN' })
-    if ($ok) { Add-UiLine @('a', $(if ($doTrace -and -not $Script:BorrarCredenciales) { 'borrado y comprobado, menos las credenciales guardadas' } elseif ($doTrace -and $toDelete.Count -eq @($items).Count) { 'equipo limpio, comprobado' } elseif ($doTrace) { 'borrado lo elegido, comprobado' } else { 'hecho, comprobado' })) }
+    if ($ok) { Add-UiLine @('f', $(if ($doTrace -and -not $Script:BorrarCredenciales) { 'borrado y comprobado, menos las credenciales guardadas' } elseif ($doTrace -and $toDelete.Count -eq @($items).Count) { 'equipo limpio, comprobado' } elseif ($doTrace) { 'borrado lo elegido, comprobado' } else { 'hecho, comprobado' })) }
     elseif ($pendOnly) { Add-UiLine @('y', 'falta reiniciar: lo que estaba en uso se borra al arrancar') }
     else { Add-UiLine @('h', 'con fallos, mira el log') }
     Add-UiLine @('f', '')
